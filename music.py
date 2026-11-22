@@ -324,13 +324,13 @@ class Music(commands.Cog):
                 if not song:
                     # database unreachable - stop instead of recursing forever
                     self.is_playing = False
-                    self._retire_panel()
+                    self._idle_panel()
                     return
                 self.queue.extend(song)
                 await self.play_after(ctx)
             else:
                 self.is_playing = False
-                self._retire_panel()
+                self._idle_panel()
 
     # ------------------------------------------------------------------ panel
 
@@ -482,6 +482,31 @@ class Music(commands.Cog):
     async def unlike(self, user, title):
         async with self._like_lock:
             return await db_unlike(user.id, self._clean(title))
+
+    def _idle_panel(self):
+        """The queue ran out: the panel stays live as a way to start again,
+        without the buttons that need a song playing."""
+        view, msg = self._panel, self._panel_msg
+        if view is None:
+            return
+        view.go_idle()
+        self._spawn(self._edit_panel(view, msg))
+
+    async def _edit_panel(self, view, msg):
+        try:
+            await msg.edit(view=view)
+        except discord.HTTPException:
+            # past the 15 minutes a slash command's reply can be edited: the
+            # stale buttons answer "nothing is playing" if pressed
+            log.debug("could not update the panel", exc_info=True)
+
+    async def start_autoplay(self, interaction):
+        """Autoplay switched on from a panel while nothing plays: start it,
+        as `.autoplay` does."""
+        if self.is_playing:
+            return
+        self.is_playing = True          # claimed before any await
+        await self.play_after(_ChannelContext.for_interaction(interaction))
 
     def _retire_panel(self):
         """Takes the controls off the current panel, in the background."""

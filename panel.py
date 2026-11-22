@@ -1,7 +1,9 @@
 """The now playing panel: a dropdown of suggested songs plus playback buttons.
 
-There is one live panel at a time. When the song changes the old panel's
-controls are stripped; when that edit is not possible (the reply to a slash
+There is one live panel at a time. When the queue runs out the panel stays,
+minus the playback buttons, as a quick way to start again: a pick from its
+list or turning Autoplay on starts playing. When the song changes the old
+panel's controls are stripped; when that edit is not possible (the reply to a slash
 command can only be edited for 15 minutes) the old panel's interaction_check
 retires it on the first click instead. Panels do not survive a restart - a
 click on one from before it gets Discord's own "interaction failed".
@@ -217,6 +219,12 @@ class NowPlayingPanel(discord.ui.View):
         self._paint()
 
     # ------------------------------------------------------------- display
+    def go_idle(self):
+        """The queue ran out: keep the list, Like, For you, Autoplay and
+        Leave; drop the buttons that need a song playing."""
+        for item in (self.pause_button, self.skip_button, self.loop_button, self.shuffle_button):
+            self.remove_item(item)
+
     def _paint(self, voice=None):
         paused = voice is not None and voice.is_paused()
         self.pause_button.label = 'Resume' if paused else 'Pause'
@@ -314,6 +322,8 @@ class NowPlayingPanel(discord.ui.View):
         await interaction.response.edit_message(view=self)
         await interaction.followup.send(embed=qb.send_msg(
             f"Autoplay turned {'on 🤖' if self.cog.auto_play else 'off ▶️'} by {interaction.user.mention}"))
+        if self.cog.auto_play:
+            await self.cog.start_autoplay(interaction)      # nothing playing: start now
 
     @discord.ui.button(label='Leave', emoji='⏹️', style=discord.ButtonStyle.danger, row=3)
     async def leave_button(self, interaction, button):
