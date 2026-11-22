@@ -87,6 +87,32 @@ class YTDLPSource(discord.PCMVolumeTransformer):
 
         self.title = data.get('title')
         self.url = data.get('webpage_url')
+        # Set once ffmpeg hands over real audio, i.e. the stream opened. Built
+        # on the event loop (from_data runs there); read() runs on the audio
+        # thread, so it signals through call_soon_threadsafe.
+        self._loop = asyncio.get_running_loop()
+        self._started = asyncio.Event()
+        self._signalled = False
+
+    def read(self):
+        data = super().read()
+        if data and not self._signalled:
+            self._signalled = True
+            self._loop.call_soon_threadsafe(self._started.set)
+        return data
+
+    @property
+    def started(self):
+        """Whether any audio has come out of the stream yet."""
+        return self._signalled
+
+    async def wait_started(self, timeout):
+        """True once audio is flowing, False if it has not after `timeout`s."""
+        try:
+            await asyncio.wait_for(self._started.wait(), timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
 
     @classmethod
     async def fetch_data(cls, url, *, loop=None, timeout=EXTRACT_TIMEOUT):

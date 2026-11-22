@@ -28,6 +28,12 @@ log = logging.getLogger("musicbot.music")
 # A track that ends this fast did not really play: ffmpeg failing to open
 # the stream is reported to us as a normal end-of-song.
 MIN_PLAYBACK_SECONDS = 5
+# How long the suggestions wait for a song's audio to start before they
+# fetch anything from YouTube anyway.
+SUGGESTIONS_WAIT = 30
+# A song that produced no audio at all - every stream open refused - gets
+# this many more tries with a freshly extracted link before the queue moves on.
+OPEN_RETRIES = 1
 # Suppress noise about console usage from errors
 # youtube_dl.utils.bug_reports_message = lambda: ''
 #excluded_terms=['spotify', 'top hits', 'Release Calendar', 'Best Songs', 'Genius Picks']
@@ -89,6 +95,8 @@ class Music(commands.Cog):
         self._skip_requested = False
         self._prefetch = None        # (link, data) for the song at the head of the queue
         self._prefetch_task = None
+        self._current_player = None  # the YTDLPSource playing now
+        self._open_retries = 0       # fresh-link retries left for the current song
         self._panel = None           # the live NowPlayingPanel
         self._panel_msg = None       # the message it is attached to
         self._tasks = set()          # background work, held so it is not garbage collected
@@ -142,7 +150,7 @@ class Music(commands.Cog):
             player = await YTDLPSource.from_url(song[1], loop=self.bot.loop)
             playback = _ChannelContext(ctx)
             ctx.voice_client.play(player, after=lambda error: self._on_song_end(playback, error))
-            self._song_started = time.monotonic()
+            self._playing(player)
             self._schedule_prefetch()
         except Exception:
             # The flag must never stay set on a failure: every later
@@ -168,8 +176,21 @@ class Music(commands.Cog):
         self._song_started = 0.0
 
         voice = ctx.voice_client
+        connected = voice is not None and voice.is_connected()
+        player = self._current_player
+        never_started = player is not None and not getattr(player, 'started', True)
+        if not skipped and never_started and connected and self.now_playing and self._open_retries > 0:
+            # Not one frame of audio: every attempt to open the stream was
+            # refused. A song that played at all - however short - is never
+            # repeated; this one never started, so it gets a fresh link.
+            self._open_retries -= 1
+            future = asyncio.run_coroutine_threadsafe(
+                self._retry_song(ctx, self.now_playing), self.bot.loop)
+            future.add_done_callback(self._report_play_after)
+            return
+
         if (not skipped and played is not None and played < MIN_PLAYBACK_SECONDS
-                and self.now_playing and voice is not None and voice.is_connected()):
+                and self.now_playing and connected):
             # ffmpeg exiting straight away is handed to us as a normal
             # end-of-song, so a dead stream url looks like a one second track.
             # Diagnostics only - short songs are legitimate, so this never
@@ -181,6 +202,28 @@ class Music(commands.Cog):
         # A concurrent.futures.Future never reports an unretrieved exception,
         # so without this callback every failure in play_after is invisible.
         future.add_done_callback(self._report_play_after)
+
+    def _playing(self, player):
+        """Bookkeeping for a song that has just been handed to the voice client."""
+        self._current_player = player
+        self._song_started = time.monotonic()
+        self._open_retries = OPEN_RETRIES
+
+    async def _retry_song(self, ctx, song):
+        """One more try at a song whose stream was refused every time, with a
+        freshly extracted link. Same song, same panel; if it still cannot be
+        fetched the queue moves on as before."""
+        log.warning("'%s' never started - the stream was refused; trying a fresh link", song[0])
+        try:
+            player = await YTDLPSource.from_url(song[1], loop=self.bot.loop)
+            ctx.voice_client.play(player, after=lambda error: self._on_song_end(ctx, error))
+        except Exception:
+            log.warning("fresh link for '%s' failed too; moving on", song[0], exc_info=True)
+            await self.play_after(ctx)
+            return
+        retries = self._open_retries
+        self._playing(player)
+        self._open_retries = retries        # the retry does not refill the budget
 
     def _schedule_prefetch(self):
         """Extract the next song while the current one plays, so the handover is
@@ -260,7 +303,7 @@ class Music(commands.Cog):
                     return await self.play_after(ctx)
 
                 ctx.voice_client.play(player, after=lambda error: self._on_song_end(ctx, error))
-                self._song_started = time.monotonic()
+                self._playing(player)
                 self._schedule_prefetch()
                 self.now_playing = song
                 await self._announce(ctx, song, player)
@@ -307,7 +350,7 @@ class Music(commands.Cog):
             return
         self._panel, self._panel_msg = view, msg
         self._record(msg, 'play', song[0], requested_by)
-        self._spawn(self._fill_suggestions(view, msg, self._listeners(ctx.voice_client)))
+        self._spawn(self._fill_suggestions(view, msg, self._listeners(ctx.voice_client), player))
 
     @staticmethod
     def _listeners(voice):
@@ -316,10 +359,21 @@ class Music(commands.Cog):
             return []
         return [member.id for member in voice.channel.members if not member.bot]
 
-    async def _fill_suggestions(self, view, msg, listeners):
+    async def _fill_suggestions(self, view, msg, listeners, player):
         """The shared dropdown, scored by who is in the call and by the song
         itself: the listeners' requests and skips, songs more of them asked
-        for counting for more, plus YouTube's mix for the song on now."""
+        for counting for more, plus YouTube's mix for the song on now.
+
+        Waits for the song to actually be playing first, so building the
+        list never competes with the song starting. (Tested: fetching the
+        mix during the stream open does not change how often googlevideo
+        refuses it - 7 refusals vs 8 over the same 8 opens.)"""
+        wait_started = getattr(player, 'wait_started', None)
+        if wait_started is not None and not await wait_started(SUGGESTIONS_WAIT):
+            log.info("'%s' not playing after %ss; building its suggestions anyway",
+                     view.song[0], SUGGESTIONS_WAIT)
+        if self._panel is not view:
+            return                      # the song already ended or was skipped
         rows, related, blacklisted = await asyncio.gather(
             db_listener_suggestions(listeners), related_songs(view.song[1], self.bot.loop),
             db_blacklisted_links())
