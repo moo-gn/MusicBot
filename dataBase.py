@@ -101,3 +101,64 @@ async def get_blacklist(ctx):
 		print(f"[DB] get_blacklist failed: {type(e).__name__}: {e}")
 		await ctx.send(embed=qb.send_msg(DB_UNREACHABLE))
 		return []
+
+# play_events is written live from here on. Each row is keyed on the id of the
+# bot message that announced it - the same key collect_plays used to rebuild the
+# history - so the history and the live rows can overlap without double counts.
+async def db_log_event(message_id, ts, channel_id, user_id, user_name, action, song):
+	"""
+	Appends one row to play_events.
+
+	Never raises: like db_add_song, playback must not depend on it.
+	"""
+	try:
+		await client.execute("""
+			INSERT IGNORE INTO play_events
+				(message_id, ts, channel_id, user_id, user_name, action, song)
+			VALUES (%s, %s, %s, %s, %s, %s, %s);
+			""", (message_id, ts, channel_id, user_id, user_name, action, song))
+	except Exception as e:
+		print(f"[DB] could not log {action} '{song}': {type(e).__name__}: {e}")
+
+# Suggestions. Every deliberate request counts for all time, and one made in
+# the last RECENT_DAYS counts RECENT_BOOST more on top - with 9, about two
+# thirds of the dropdown comes from the last month and the rest from history.
+# The listener's own requests count PERSONAL_WEIGHT times, and skips count
+# against a song with the same weights. Queue advances and autoplay carry no
+# user and are left out: nobody chose them.
+RECENT_DAYS = 30
+RECENT_BOOST = 9
+PERSONAL_WEIGHT = 3
+SUGGESTION_POOL = 60
+
+async def db_suggestions(user_id=None):
+	"""
+	Returns up to SUGGESTION_POOL (song, link, score, recent_requests) rows,
+	best first, or [] if the db is down. user_id None means nobody in
+	particular asked for the current song, so no one's taste is favoured.
+	"""
+	try:
+		return await client.execute("""
+			SELECT m.song, m.link, s.score, s.recent
+			FROM (
+				SELECT song,
+					SUM((1 + %s * (ts >= UTC_TIMESTAMP() - INTERVAL %s DAY))
+						* IF(user_id = %s, %s, 1)
+						* IF(action = 'skip', -1, 1)) AS score,
+					SUM(action <> 'skip' AND ts >= UTC_TIMESTAMP() - INTERVAL %s DAY) AS recent
+				FROM play_events
+				WHERE user_id IS NOT NULL
+				  AND action IN ('play', 'queue', 'next', 'skipto', 'like', 'skip')
+				GROUP BY song
+				HAVING score > 0
+				ORDER BY score DESC
+				LIMIT %s
+			) s
+			JOIN music m ON m.song = CONVERT(s.song USING utf8)
+			WHERE COALESCE(m.blacklisted, 0) = 0 AND m.link IS NOT NULL AND m.link <> ''
+			ORDER BY s.score DESC;
+			""", (RECENT_BOOST, RECENT_DAYS, user_id, PERSONAL_WEIGHT, RECENT_DAYS, SUGGESTION_POOL),
+			fetch='all')
+	except Exception as e:
+		print(f"[DB] suggestions failed: {type(e).__name__}: {e}")
+		return []

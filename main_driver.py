@@ -31,6 +31,18 @@ async def main():
       await bot.add_cog(Music(bot, GENIUS_TOKEN))
       await bot.start(TOKEN)
 
+async def setup_hook():
+    # Registers the hybrid commands as slash commands. Runs once per start,
+    # after login and before the gateway connects; text commands work even
+    # if it fails.
+    try:
+        synced = await bot.tree.sync()
+        log.info('synced %d slash commands', len(synced))
+    except Exception:
+        log.exception('slash command sync failed; text commands still work')
+
+bot.setup_hook = setup_hook
+
 @bot.event
 async def on_ready():
     log.info('Logged in as %s (ID: %s)', bot.user, bot.user.id)
@@ -40,8 +52,12 @@ async def on_ready():
 async def on_command_error(ctx, error):
     if isinstance(error, commands.CommandNotFound):
         return
+    # A text command wraps the real exception once; a slash command wraps it
+    # twice (HybridCommandError -> app_commands.CommandInvokeError -> it).
+    original = error
+    while getattr(original, "original", None) is not None:
+        original = original.original
     # search_yt raises LookupError when youtube returns no usable result.
-    original = getattr(error, "original", None)
     if isinstance(original, LookupError):
         log.info("no search result for %r", original.args[0] if original.args else "?")
         await ctx.send(embed=qb.send_msg(
@@ -52,6 +68,13 @@ async def on_command_error(ctx, error):
         log.info("command '%s' stopped: %s", ctx.command, error)
         return
     log.error("command '%s' failed", ctx.command, exc_info=error)
+    # A failed text command has always stayed quiet, but a slash command left
+    # unanswered sits on "thinking..." forever.
+    if ctx.interaction is not None:
+        try:
+            await ctx.send(embed=qb.send_msg("Something went wrong with that command"))
+        except Exception:
+            log.exception("could not report the failure to the slash command")
 
 @bot.event
 async def on_error(event, *args, **kwargs):

@@ -89,3 +89,28 @@ def send_msg(message: str):
   :params: message - str
   """
   return Embed(description = message, color=color_in)  
+
+def _clock(seconds):
+  """42:07 / 1:02:07, or None for a live stream with no length."""
+  if not seconds:
+    return None
+  seconds = int(seconds)
+  hours, rest = divmod(seconds, 3600)
+  minutes, secs = divmod(rest, 60)
+  return f'{hours}:{minutes:02}:{secs:02}' if hours else f'{minutes}:{secs:02}'
+
+def now_playing(title: str, link: str, duration, requester=None, thumbnail=None, tags: str = ''):
+  """
+  The now playing panel. The title is the embed's own link, which keeps
+  brackets in song names from breaking markdown. Mentions inside an embed
+  never ping, so naming the requester is safe.
+  """
+  embed = Embed(title=(title or link)[:256], url=link, color=color_in)
+  embed.set_author(name='Now Playing')
+  embed.add_field(name='Duration', value=f'`{_clock(duration) or "live"}`', inline=True)
+  embed.add_field(name='Requested by', value=requester.mention if requester else '🎲 random pick', inline=True)
+  if thumbnail:
+    embed.set_thumbnail(url=thumbnail)
+  if tags:
+    embed.set_footer(text=tags)
+  return embed
