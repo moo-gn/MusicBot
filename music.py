@@ -12,12 +12,12 @@ import yt_dlp as youtube_dl
 from discord import app_commands
 from discord.ext import commands
 from discord.ext.commands import Context
-from dataBase import (db_add_song, db_log_event, db_common_suggestions, db_suggestions,
+from dataBase import (db_add_song, db_log_event, db_listener_suggestions, db_suggestions,
                       db_has_liked, db_unlike, db_blacklisted_links, random_songs,
                       artist_songs, blacklist, get_blacklist)
 import embeds as qb
 from embed_paginator import Paginator
-from panel import NowPlayingPanel, blend, pick_suggestions, youtube_candidates
+from panel import NowPlayingPanel, rank_candidates
 from ytdlpSource import YTDLPSource, related_songs
 from search_yt import search
 from lyricsgenius import Genius
@@ -307,27 +307,40 @@ class Music(commands.Cog):
             return
         self._panel, self._panel_msg = view, msg
         self._record(msg, 'play', song[0], requested_by)
-        self._spawn(self._fill_suggestions(view, msg))
+        self._spawn(self._fill_suggestions(view, msg, self._listeners(ctx.voice_client)))
 
-    async def _fill_suggestions(self, view, msg):
-        """The shared dropdown: common ground - songs at least two people ask
-        for and nobody skips more than they ask for - with every third pick
-        from YouTube's mix for the song on now."""
+    @staticmethod
+    def _listeners(voice):
+        """Ids of the people (not bots) in the bot's voice channel."""
+        if voice is None or voice.channel is None:
+            return []
+        return [member.id for member in voice.channel.members if not member.bot]
+
+    async def _fill_suggestions(self, view, msg, listeners):
+        """The shared dropdown, scored by who is in the call and by the song
+        itself: the listeners' requests and skips, songs more of them asked
+        for counting for more, plus YouTube's mix for the song on now."""
         rows, related, blacklisted = await asyncio.gather(
-            db_common_suggestions(), related_songs(view.song[1], self.bot.loop), db_blacklisted_links())
+            db_listener_suggestions(listeners), related_songs(view.song[1], self.bot.loop),
+            db_blacklisted_links())
         view.related, view.blacklisted = related, blacklisted     # reused by "For you"
         if self._panel is not view:
             return                      # the song changed while these ran
-        busy = self._queued_links() | {view.song[1]}
-        history = pick_suggestions(
-            [(title, link, score, self._common_note(recent, people))
-             for title, link, score, recent, people in rows], busy, k=len(rows))
-        youtube = youtube_candidates(related, busy | {c[1] for c in history} | blacklisted)
-        view.suggest.load(blend(history, youtube))
+        history = [(title, link, net * people, self._listener_note(recent, people))
+                   for title, link, net, recent, people in rows]
+        view.suggest.load(rank_candidates(
+            history, related, self._queued_links() | {view.song[1]} | blacklisted,
+            self._queued_titles() + [view.song[0]]))
         try:
             await msg.edit(view=view)
         except discord.HTTPException:
             log.warning("could not add suggestions to the panel", exc_info=True)
+
+    def _queued_titles(self):
+        titles = [s[0] for s in self.queue]
+        if self.now_playing:
+            titles.append(self.now_playing[0])
+        return titles
 
     def _queued_links(self):
         links = {s[1] for s in self.queue}
@@ -336,8 +349,8 @@ class Music(commands.Cog):
         return links
 
     @staticmethod
-    def _common_note(recent, people):
-        note = f'picked by {int(people)} people'
+    def _listener_note(recent, people):
+        note = f'{int(people)} of you picked it' if people > 1 else 'one of you picked it'
         return note + (f' · {int(recent)}× this month' if recent else '')
 
     @staticmethod
@@ -346,16 +359,12 @@ class Music(commands.Cog):
 
     async def personal_candidates(self, user, view=None):
         """The "For you" dropdown: what `user` asks for, with YouTube's mix for
-        the song on now blended in the same way as the shared one."""
+        the song on now ranked in the same way as the shared one."""
         rows = await db_suggestions(user.id)
-        busy = self._queued_links()
-        history = pick_suggestions(
-            [(title, link, score, self._personal_note(mine)) for title, link, score, mine in rows],
-            busy, k=len(rows))
+        history = [(title, link, score, self._personal_note(mine)) for title, link, score, mine in rows]
         related = view.related if view is not None else []
         blacklisted = view.blacklisted if view is not None else set()
-        youtube = youtube_candidates(related, busy | {c[1] for c in history} | blacklisted)
-        return blend(history, youtube)
+        return rank_candidates(history, related, self._queued_links() | blacklisted, self._queued_titles())
 
     # ------------------------------------------------------------------ likes
 

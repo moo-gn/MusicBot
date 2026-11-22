@@ -12,6 +12,7 @@ with a message only the clicker can see.
 """
 import logging
 import random
+import re
 
 import discord
 
@@ -20,46 +21,63 @@ import embeds as qb
 log = logging.getLogger("musicbot.panel")
 
 SUGGESTIONS_SHOWN = 10
-YOUTUBE_EVERY = 3          # every third suggestion comes from YouTube's mix
 YOUTUBE_NOTE = '▶ YouTube mix for this song'
+# Two signals make up a list: the people (their history, as scored rows) and
+# the song itself (YouTube's mix for what is playing). A song with both - the
+# room plays it and YouTube relates it to this one - counts RELATED_BOOST
+# times. A mix song nobody has played weighs MIX_WEIGHT average history songs.
+RELATED_BOOST = 3
+MIX_WEIGHT = 2.0
 
 
-def pick_suggestions(rows, exclude_links, k=SUGGESTIONS_SHOWN):
-    """Draws k of the (title, link, score, note) rows without replacement,
-    each with a chance that follows its score (Efraimidis-Spirakis), so the
-    list changes every song but leans the way the scores do. Songs already
-    playing or queued are left out, and a link stored under two titles is
-    offered once. Returns (title, link, note)."""
-    pool, seen = [], set(exclude_links)
-    for title, link, score, note in rows:
-        if not title or link in seen or score <= 0:
+_UPLOAD_NOISE = re.compile(
+    r"\(.*?\)|\[.*?\]|\b(official|music|video|audio|lyrics?|visuali[sz]er|hq|hd|4k|remaster(ed)?|ft|feat)\b", re.I)
+
+
+def song_key(title):
+    """A rough identity for a song across uploads, so 'Halsey - Without Me
+    (Official Video)' and 'Halsey - Without Me [Audio]' count as one. YouTube's
+    mix mostly links other uploads than the ones the server played, so links
+    alone almost never match. Titles too short to tell apart get no key."""
+    key = " ".join(re.sub(r"[^\w]+", " ", _UPLOAD_NOISE.sub(" ", (title or "").lower())).split())
+    return key if len(key) >= 8 else None
+
+
+def rank_candidates(history, related, exclude_links, exclude_titles=()):
+    """Merges history rows (title, link, score, note) and YouTube's mix
+    (title, link) into one list of (title, link, note), drawn without
+    replacement with chances that follow the scores (Efraimidis-Spirakis):
+    the order changes every time but leans the way the scores do. Songs
+    playing or queued are left out by link and by title, and a song
+    offered under two uploads appears once."""
+    seen = set(exclude_links)
+    seen_keys = {k for k in map(song_key, exclude_titles) if k}
+    mix_links = {link for _title, link in related}
+    mix_keys = {k for k in (song_key(title) for title, _link in related) if k}
+    rows = []
+    for title, link, score, note in history:
+        key = song_key(title)
+        if not title or score <= 0 or link in seen or (key and key in seen_keys):
             continue
         seen.add(link)
-        pool.append((title, link, float(score), note))
-    pool.sort(key=lambda r: random.random() ** (1.0 / r[2]), reverse=True)
-    return [(title, link, note) for title, link, _score, note in pool[:k]]
-
-
-def youtube_candidates(related, exclude_links):
-    """YouTube's mix as (title, link, note), minus anything excluded."""
-    out, seen = [], set(exclude_links)
+        if key:
+            seen_keys.add(key)
+        rows.append([title, link, float(score), note, key])
+    average = sum(r[2] for r in rows) / len(rows) if rows else 1.0
+    for row in rows:
+        if row[1] in mix_links or (row[4] and row[4] in mix_keys):
+            row[2] *= RELATED_BOOST
+            row[3] = f'▶ {row[3]} · in the mix'
     for title, link in related:
-        if link not in seen:
-            seen.add(link)
-            out.append((title, link, YOUTUBE_NOTE))
-    return out
-
-
-def blend(history, youtube):
-    """Two from the server's history, then one from YouTube's mix, repeated.
-    Whichever runs out first, the other fills the rest."""
-    out, history, youtube = [], list(history), list(youtube)
-    while history or youtube:
-        out.extend(history[:YOUTUBE_EVERY - 1])
-        del history[:YOUTUBE_EVERY - 1]
-        if youtube:
-            out.append(youtube.pop(0))
-    return out
+        key = song_key(title)
+        if not title or link in seen or (key and key in seen_keys):
+            continue
+        seen.add(link)
+        if key:
+            seen_keys.add(key)
+        rows.append([title, link, MIX_WEIGHT * average, YOUTUBE_NOTE, key])
+    rows.sort(key=lambda r: random.random() ** (1.0 / r[2]), reverse=True)
+    return [(title, link, note) for title, link, _score, note, _key in rows]
 
 
 def like_embed(title, liked, *, already=False, ok=True):
