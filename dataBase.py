@@ -77,7 +77,9 @@ async def blacklist(ctx, msg):
 			await ctx.send(embed=qb.send_msg(f"{msg} doesn't exist in The Database"))
 			return
 
-		blacklisted = result[0] ^ 1
+		# Songs added since mid 2025 have the flag unset (NULL), not 0 - that
+		# made every one of them crash here and report the db as unreachable.
+		blacklisted = (result[0] or 0) ^ 1
 		await client.execute(
 			"UPDATE music SET blacklisted=%s WHERE song=%s;", (blacklisted, msg))
 	except Exception as e:
