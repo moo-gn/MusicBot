@@ -5,6 +5,7 @@ import logging
 import random
 import re
 import time
+from collections import deque
 from typing import Optional
 
 import discord
@@ -34,6 +35,9 @@ SUGGESTIONS_WAIT = 30
 # A song that produced no audio at all - every stream open refused - gets
 # this many more tries with a freshly extracted link before the queue moves on.
 OPEN_RETRIES = 1
+# Autoplay never picks one of the last AUTOPLAY_NO_REPEAT songs played.
+AUTOPLAY_NO_REPEAT = 30
+AUTOPLAY_LABEL = '🤖 autoplay'      # shown as "Requested by" on its picks
 # Suppress noise about console usage from errors
 # youtube_dl.utils.bug_reports_message = lambda: ''
 #excluded_terms=['spotify', 'top hits', 'Release Calendar', 'Best Songs', 'Genius Picks']
@@ -86,7 +90,7 @@ class Music(commands.Cog):
         self.bot = bot
         self.genius: Genius = Genius(access_token=GENIUS_TOKEN, timeout=5, retries=2, remove_section_headers=True, skip_non_songs=True,
                                      excluded_terms=['spotify', 'top hits', 'Release Calendar', 'Best Songs', 'Genius Picks'])
-        self.queue = []              # [title, link] or [title, link, requester]
+        self.queue = []              # [title, link] or [title, link, requester or label]
         self.now_playing = []
         self.loop = False
         self.auto_play = False
@@ -96,6 +100,7 @@ class Music(commands.Cog):
         self._prefetch = None        # (link, data) for the song at the head of the queue
         self._prefetch_task = None
         self._current_player = None  # the YTDLPSource playing now
+        self._recent = deque(maxlen=AUTOPLAY_NO_REPEAT)   # (title, link) of songs started lately
         self._open_retries = 0       # fresh-link retries left for the current song
         self._panel = None           # the live NowPlayingPanel
         self._panel_msg = None       # the message it is attached to
@@ -160,6 +165,7 @@ class Music(commands.Cog):
             await ctx.send(embed=qb.send_msg(f"Couldn't start **{song[0]}** - try again"))
             return
         self.now_playing = song
+        self._recent.append((song[0], song[1]))
         await self._announce(ctx, song, player, requested_by=requested_by)
         await db_add_song(song=song[0], link=song[1])
 
@@ -306,11 +312,15 @@ class Music(commands.Cog):
                 self._playing(player)
                 self._schedule_prefetch()
                 self.now_playing = song
+                self._recent.append((song[0], song[1]))
                 await self._announce(ctx, song, player)
                 await db_add_song(song=song[0], link=song[1])
 
             elif self.auto_play:
-                song = await random_songs(ctx, 1)
+                song = await self._autoplay_pick(ctx)
+                if not song:
+                    # nothing to go on (no history, no mix): the old random pick
+                    song = await random_songs(ctx, 1)
                 if not song:
                     # database unreachable - stop instead of recursing forever
                     self.is_playing = False
@@ -389,6 +399,37 @@ class Music(commands.Cog):
             await msg.edit(view=view)
         except discord.HTTPException:
             log.warning("could not add suggestions to the panel", exc_info=True)
+
+    async def _autoplay_pick(self, ctx):
+        """Autoplay's next song, chosen the way the shared dropdown is: scored
+        by the people in the call, plus YouTube's mix for the song that just
+        ended - one weighted draw, so about a third of picks come from the
+        mix. Songs played lately are left out. [] if there is nothing to go on."""
+        listeners = self._listeners(ctx.voice_client)
+        seed = self.now_playing
+        view = self._panel
+        if view is not None and seed and view.song[1] == seed[1] and view.related:
+            # the panel fetched this song's mix while it played
+            related, blacklisted = view.related, view.blacklisted
+            rows = await db_listener_suggestions(listeners)
+        elif seed:
+            rows, related, blacklisted = await asyncio.gather(
+                db_listener_suggestions(listeners), related_songs(seed[1], self.bot.loop),
+                db_blacklisted_links())
+        else:
+            rows, blacklisted = await asyncio.gather(db_listener_suggestions(listeners), db_blacklisted_links())
+            related = []
+        history = [(title, link, net * people, '') for title, link, net, _recent, people in rows]
+        picks = rank_candidates(
+            history, related,
+            {link for _title, link in self._recent} | self._queued_links() | blacklisted,
+            [title for title, _link in self._recent] + self._queued_titles())
+        if not picks:
+            return []
+        title, link, _note = picks[0]
+        log.info("autoplay picked '%s' (%d listeners, %d history, %d mix)",
+                 title, len(listeners), len(history), len(related))
+        return [[title, link, AUTOPLAY_LABEL]]
 
     def _queued_titles(self):
         titles = [s[0] for s in self.queue]

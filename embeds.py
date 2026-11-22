@@ -108,7 +108,9 @@ def now_playing(title: str, link: str, duration, requester=None, thumbnail=None,
   embed = Embed(title=(title or link)[:256], url=link, color=color_in)
   embed.set_author(name='Now Playing')
   embed.add_field(name='Duration', value=f'`{_clock(duration) or "live"}`', inline=True)
-  embed.add_field(name='Requested by', value=requester.mention if requester else '🎲 random pick', inline=True)
+  # a person, a label such as autoplay's, or nobody (a random pick)
+  who = requester.mention if hasattr(requester, 'mention') else (requester or '🎲 random pick')
+  embed.add_field(name='Requested by', value=who, inline=True)
   if thumbnail:
     embed.set_thumbnail(url=thumbnail)
   if tags:
