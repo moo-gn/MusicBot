@@ -12,11 +12,12 @@ import yt_dlp as youtube_dl
 from discord import app_commands
 from discord.ext import commands
 from discord.ext.commands import Context
-from dataBase import (db_add_song, db_log_event, db_suggestions, db_has_liked, db_unlike,
-                      db_blacklisted_links, random_songs, artist_songs, blacklist, get_blacklist)
+from dataBase import (db_add_song, db_log_event, db_common_suggestions, db_suggestions,
+                      db_has_liked, db_unlike, db_blacklisted_links, random_songs,
+                      artist_songs, blacklist, get_blacklist)
 import embeds as qb
 from embed_paginator import Paginator
-from panel import NowPlayingPanel, blend, pick_suggestions
+from panel import NowPlayingPanel, blend, pick_suggestions, youtube_candidates
 from ytdlpSource import YTDLPSource, related_songs
 from search_yt import search
 from lyricsgenius import Genius
@@ -47,6 +48,12 @@ class _ChannelContext:
     def __init__(self, ctx):
         self.guild = ctx.guild
         self.channel = ctx.channel
+
+    @classmethod
+    def for_interaction(cls, interaction):
+        here = cls.__new__(cls)
+        here.guild, here.channel = interaction.guild, interaction.channel
+        return here
 
     @property
     def voice_client(self):
@@ -117,25 +124,7 @@ class Music(commands.Cog):
 
             if not self.is_playing:
                 self.is_playing = True
-                try:
-                    player = await YTDLPSource.from_url(info[1], loop=self.bot.loop)
-                    playback = _ChannelContext(ctx)
-                    ctx.voice_client.play(player, after=lambda error: self._on_song_end(playback, error))
-                    self._song_started = time.monotonic()
-                    self._schedule_prefetch()
-                except Exception:
-                    # The flag must never stay set on a failure: every later
-                    # request would be queued and nothing would ever fetch again.
-                    self.is_playing = False
-                    log.exception("could not start '%s' (%s)", info[0], info[1])
-                    await ctx.send(embed=qb.send_msg(f"Couldn't start **{info[0]}** - try again"))
-                    return
-                self.now_playing = song
-                await self._announce(ctx, song, player, requested_by=ctx.author)
-                await db_add_song(song=info[0], link=info[1])
-
-                if self.loop:
-                    self.queue.append(song)
+                await self._start_now(ctx, song, requested_by=ctx.author)
 
             else:
                 self.queue.append(song)
@@ -143,6 +132,31 @@ class Music(commands.Cog):
                 msg = await ctx.send(embed=qb.send_msg(f'Added **{info[0]}** to queue {loop_tag}'))
                 self._record(msg, 'queue', info[0], ctx.author)
 
+
+    async def _start_now(self, ctx, song, requested_by):
+        """Plays `song` straight away; the caller has already set is_playing,
+        before any await, so a second request queues instead of racing. ctx
+        posts the panel - for a command its own ctx, so a slash command's
+        reply is the panel itself."""
+        try:
+            player = await YTDLPSource.from_url(song[1], loop=self.bot.loop)
+            playback = _ChannelContext(ctx)
+            ctx.voice_client.play(player, after=lambda error: self._on_song_end(playback, error))
+            self._song_started = time.monotonic()
+            self._schedule_prefetch()
+        except Exception:
+            # The flag must never stay set on a failure: every later
+            # request would be queued and nothing would ever fetch again.
+            self.is_playing = False
+            log.exception("could not start '%s' (%s)", song[0], song[1])
+            await ctx.send(embed=qb.send_msg(f"Couldn't start **{song[0]}** - try again"))
+            return
+        self.now_playing = song
+        await self._announce(ctx, song, player, requested_by=requested_by)
+        await db_add_song(song=song[0], link=song[1])
+
+        if self.loop:
+            self.queue.append(song)
 
     def _on_song_end(self, ctx, error=None):
         """`after=` callback. Runs on the audio thread, so it must not block."""
@@ -296,19 +310,19 @@ class Music(commands.Cog):
         self._spawn(self._fill_suggestions(view, msg))
 
     async def _fill_suggestions(self, view, msg):
-        """The shared dropdown: what the whole server has been playing, with
-        every third pick from YouTube's mix for the song on now."""
+        """The shared dropdown: common ground - songs at least two people ask
+        for and nobody skips more than they ask for - with every third pick
+        from YouTube's mix for the song on now."""
         rows, related, blacklisted = await asyncio.gather(
-            db_suggestions(None), related_songs(view.song[1], self.bot.loop), db_blacklisted_links())
+            db_common_suggestions(), related_songs(view.song[1], self.bot.loop), db_blacklisted_links())
+        view.related, view.blacklisted = related, blacklisted     # reused by "For you"
         if self._panel is not view:
             return                      # the song changed while these ran
-        history = self._table_candidates(rows, self._queued_links() | {view.song[1]})
-        taken = self._queued_links() | {view.song[1]} | {c[1] for c in history} | blacklisted
-        youtube = []
-        for title, link in related:
-            if link not in taken:
-                taken.add(link)
-                youtube.append((title, link, '▶ YouTube mix for this song'))
+        busy = self._queued_links() | {view.song[1]}
+        history = pick_suggestions(
+            [(title, link, score, self._common_note(recent, people))
+             for title, link, score, recent, people in rows], busy, k=len(rows))
+        youtube = youtube_candidates(related, busy | {c[1] for c in history} | blacklisted)
         view.suggest.load(blend(history, youtube))
         try:
             await msg.edit(view=view)
@@ -322,14 +336,26 @@ class Music(commands.Cog):
         return links
 
     @staticmethod
-    def _table_candidates(rows, exclude):
-        """Every scored song as (title, link, note), in a weighted random order."""
-        return [(title, link, f'{recent}× in the last month' if recent else "from the server's history")
-                for title, link, _score, recent in pick_suggestions(rows, exclude, k=len(rows))]
+    def _common_note(recent, people):
+        note = f'picked by {int(people)} people'
+        return note + (f' · {int(recent)}× this month' if recent else '')
 
-    async def personal_candidates(self, user):
-        """The "For you" dropdown: weighted towards what `user` requests."""
-        return self._table_candidates(await db_suggestions(user.id), self._queued_links())
+    @staticmethod
+    def _personal_note(mine):
+        return f'you picked it {int(mine)}×' if mine else 'popular with the server'
+
+    async def personal_candidates(self, user, view=None):
+        """The "For you" dropdown: what `user` asks for, with YouTube's mix for
+        the song on now blended in the same way as the shared one."""
+        rows = await db_suggestions(user.id)
+        busy = self._queued_links()
+        history = pick_suggestions(
+            [(title, link, score, self._personal_note(mine)) for title, link, score, mine in rows],
+            busy, k=len(rows))
+        related = view.related if view is not None else []
+        blacklisted = view.blacklisted if view is not None else set()
+        youtube = youtube_candidates(related, busy | {c[1] for c in history} | blacklisted)
+        return blend(history, youtube)
 
     # ------------------------------------------------------------------ likes
 
@@ -371,16 +397,35 @@ class Music(commands.Cog):
         view.stop()
 
     async def queue_suggestion(self, interaction, title, link):
-        """A pick from the panel's dropdown: queued like `.p`, minus the search."""
-        if not self.is_playing:
+        """A pick from a suggestions dropdown: queued like `.p`, minus the
+        search - or, when nothing is playing, started straight away, joining
+        the picker's voice channel if the bot is not in one."""
+        song = [title, link, interaction.user]
+        if self.is_playing:
+            self.queue.append(song)
+            self._schedule_prefetch()
+            loop_tag = " 🔁" if self.loop else ""
+            msg = await interaction.followup.send(
+                embed=qb.send_msg(f'Added **{title}** to queue {loop_tag}'), wait=True)
+            self._record(msg, 'queue', title, interaction.user)
+            return
+
+        voice = interaction.guild.voice_client
+        connected = voice is not None and voice.is_connected()
+        if not connected and interaction.user.voice is None:
             return await interaction.followup.send(
-                embed=qb.send_msg('Nothing is playing - use `/play`'), ephemeral=True)
-        self.queue.append([title, link, interaction.user])
-        self._schedule_prefetch()
-        loop_tag = " 🔁" if self.loop else ""
-        msg = await interaction.followup.send(
-            embed=qb.send_msg(f'Added **{title}** to queue {loop_tag}'), wait=True)
-        self._record(msg, 'queue', title, interaction.user)
+                embed=qb.send_msg('Join a voice channel first'), ephemeral=True)
+        self.is_playing = True          # claimed before any await, as `.p` does
+        if not connected:
+            try:
+                await interaction.user.voice.channel.connect()
+            except Exception:
+                self.is_playing = False
+                log.exception("could not join voice to play a suggestion")
+                return await interaction.followup.send(
+                    embed=qb.send_msg("Couldn't join your voice channel"), ephemeral=True)
+        await self._start_now(_ChannelContext.for_interaction(interaction), song,
+                              requested_by=interaction.user)
 
     def _toggle_loop(self, voice):
         self.loop = not self.loop

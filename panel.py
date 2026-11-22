@@ -21,21 +21,33 @@ log = logging.getLogger("musicbot.panel")
 
 SUGGESTIONS_SHOWN = 10
 YOUTUBE_EVERY = 3          # every third suggestion comes from YouTube's mix
+YOUTUBE_NOTE = '▶ YouTube mix for this song'
 
 
 def pick_suggestions(rows, exclude_links, k=SUGGESTIONS_SHOWN):
-    """Draws k songs without replacement, each with a chance that follows its
-    score (Efraimidis-Spirakis), so the list changes every song but leans the
-    way the scores do. Songs already playing or queued are left out, and a link
-    stored under two titles is offered once."""
+    """Draws k of the (title, link, score, note) rows without replacement,
+    each with a chance that follows its score (Efraimidis-Spirakis), so the
+    list changes every song but leans the way the scores do. Songs already
+    playing or queued are left out, and a link stored under two titles is
+    offered once. Returns (title, link, note)."""
     pool, seen = [], set(exclude_links)
-    for song, link, score, recent in rows:
-        if not song or link in seen or score <= 0:
+    for title, link, score, note in rows:
+        if not title or link in seen or score <= 0:
             continue
         seen.add(link)
-        pool.append((song, link, float(score), int(recent or 0)))
+        pool.append((title, link, float(score), note))
     pool.sort(key=lambda r: random.random() ** (1.0 / r[2]), reverse=True)
-    return pool[:k]
+    return [(title, link, note) for title, link, _score, note in pool[:k]]
+
+
+def youtube_candidates(related, exclude_links):
+    """YouTube's mix as (title, link, note), minus anything excluded."""
+    out, seen = [], set(exclude_links)
+    for title, link in related:
+        if link not in seen:
+            seen.add(link)
+            out.append((title, link, YOUTUBE_NOTE))
+    return out
 
 
 def blend(history, youtube):
@@ -180,6 +192,8 @@ class NowPlayingPanel(discord.ui.View):
         super().__init__(timeout=None)
         self.cog = cog
         self.song = song
+        self.related = []          # YouTube's mix for this song, once fetched
+        self.blacklisted = set()   # and the blacklist it was filtered with
         self.suggest = SuggestionSelect(cog, 'Suggested songs')
         self.add_item(self.suggest)
         self._paint()
@@ -266,7 +280,7 @@ class NowPlayingPanel(discord.ui.View):
     @discord.ui.button(label='For you', emoji='✨', style=discord.ButtonStyle.secondary, row=2)
     async def for_you_button(self, interaction, button):
         await interaction.response.defer(ephemeral=True, thinking=True)
-        candidates = await self.cog.personal_candidates(interaction.user)
+        candidates = await self.cog.personal_candidates(interaction.user, self)
         if not candidates:
             return await interaction.followup.send(
                 embed=qb.send_msg('Nothing to suggest for you right now'), ephemeral=True)

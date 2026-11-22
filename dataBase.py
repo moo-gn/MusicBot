@@ -163,32 +163,76 @@ async def db_blacklisted_links():
 
 # Suggestions. Every deliberate request counts for all time, and one made in
 # the last RECENT_DAYS counts RECENT_BOOST more on top - with 9, about two
-# thirds of the dropdown comes from the last month and the rest from history.
-# For "For you" the person's own requests count PERSONAL_WEIGHT times: at 10
-# only about a third of their list matches the server's (at 3 it was half).
+# thirds of a dropdown comes from the last month and the rest from history.
 # Skips count against a song with the same weights. Queue advances and
-# autoplay carry no user and are left out: nobody chose them. The pool is
+# autoplay carry no user and are left out: nobody chose them. The pools are
 # larger than the ten shown because each pick slides the next one in.
 RECENT_DAYS = 30
 RECENT_BOOST = 9
-PERSONAL_WEIGHT = 10
 SUGGESTION_POOL = 100
+# The shared dropdown only offers common ground: songs at least
+# COMMON_MIN_PEOPLE people have asked for, and that nobody skips more often
+# than they ask for it. With 2 that leaves ~90 songs, ~40 of them from this
+# month; with 3 only 9 recent ones survive.
+COMMON_MIN_PEOPLE = 2
+# "For you": the person's own requests count PERSONAL_WEIGHT times. At 10
+# about a third of their list matches the server's; at 3 it was half.
+PERSONAL_WEIGHT = 10
 
-async def db_suggestions(user_id=None):
+async def db_common_suggestions():
 	"""
-	Returns up to SUGGESTION_POOL (song, link, score, recent_requests) rows,
-	best first, or [] if the db is down. user_id None means nobody in
-	particular asked for the current song, so no one's taste is favoured.
+	The shared dropdown's pool: up to SUGGESTION_POOL (song, link, score,
+	recent_requests, people) rows, best first, or [] if the db is down.
 	"""
 	try:
 		return await client.execute("""
-			SELECT m.song, m.link, s.score, s.recent
+			SELECT m.song, m.link, s.score, s.recent, s.people
+			FROM (
+				SELECT song,
+					SUM(wanted) - SUM(unwanted) AS score,
+					SUM(recent) AS recent,
+					SUM(asked > 0) AS people,
+					SUM(skipped > asked) AS dislikers
+				FROM (
+					SELECT user_id, song,
+						SUM(action <> 'skip') AS asked,
+						SUM(action = 'skip') AS skipped,
+						SUM(IF(action <> 'skip', 1 + %s * (ts >= UTC_TIMESTAMP() - INTERVAL %s DAY), 0)) AS wanted,
+						SUM(IF(action = 'skip', 1 + %s * (ts >= UTC_TIMESTAMP() - INTERVAL %s DAY), 0)) AS unwanted,
+						SUM(action <> 'skip' AND ts >= UTC_TIMESTAMP() - INTERVAL %s DAY) AS recent
+					FROM play_events
+					WHERE user_id IS NOT NULL
+					  AND action IN ('play', 'queue', 'next', 'skipto', 'like', 'skip')
+					GROUP BY user_id, song
+				) per_person
+				GROUP BY song
+				HAVING score > 0 AND dislikers = 0 AND people >= %s
+				ORDER BY score DESC
+				LIMIT %s
+			) s
+			JOIN music m ON m.song = CONVERT(s.song USING utf8)
+			WHERE COALESCE(m.blacklisted, 0) = 0 AND m.link IS NOT NULL AND m.link <> ''
+			ORDER BY s.score DESC;
+			""", (RECENT_BOOST, RECENT_DAYS, RECENT_BOOST, RECENT_DAYS, RECENT_DAYS,
+			      COMMON_MIN_PEOPLE, SUGGESTION_POOL), fetch='all')
+	except Exception as e:
+		print(f"[DB] common suggestions failed: {type(e).__name__}: {e}")
+		return []
+
+async def db_suggestions(user_id):
+	"""
+	The "For you" pool for one person: up to SUGGESTION_POOL (song, link,
+	score, times_they_asked) rows, best first, or [] if the db is down.
+	"""
+	try:
+		return await client.execute("""
+			SELECT m.song, m.link, s.score, s.mine
 			FROM (
 				SELECT song,
 					SUM((1 + %s * (ts >= UTC_TIMESTAMP() - INTERVAL %s DAY))
 						* IF(user_id = %s, %s, 1)
 						* IF(action = 'skip', -1, 1)) AS score,
-					SUM(action <> 'skip' AND ts >= UTC_TIMESTAMP() - INTERVAL %s DAY) AS recent
+					SUM(action <> 'skip' AND user_id = %s) AS mine
 				FROM play_events
 				WHERE user_id IS NOT NULL
 				  AND action IN ('play', 'queue', 'next', 'skipto', 'like', 'skip')
@@ -200,7 +244,7 @@ async def db_suggestions(user_id=None):
 			JOIN music m ON m.song = CONVERT(s.song USING utf8)
 			WHERE COALESCE(m.blacklisted, 0) = 0 AND m.link IS NOT NULL AND m.link <> ''
 			ORDER BY s.score DESC;
-			""", (RECENT_BOOST, RECENT_DAYS, user_id, PERSONAL_WEIGHT, RECENT_DAYS, SUGGESTION_POOL),
+			""", (RECENT_BOOST, RECENT_DAYS, user_id, PERSONAL_WEIGHT, user_id, SUGGESTION_POOL),
 			fetch='all')
 	except Exception as e:
 		print(f"[DB] suggestions failed: {type(e).__name__}: {e}")
