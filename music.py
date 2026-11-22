@@ -740,15 +740,13 @@ class Music(commands.Cog):
             if not self.is_playing:
                 await self.play_after(ctx)
 
-    # Text only: a slash command cannot take a variable number of words.
-    @commands.command(aliases=['B'])
-    async def blacklist(self, ctx: Context, *args):
-        """
-        add argument or current song to blacklist
-        """
+    @commands.hybrid_command(aliases=['B'])
+    @app_commands.describe(song="A song's exact title instead of the one playing")
+    async def blacklist(self, ctx: Context, *, song: Optional[str] = None):
+        """Blacklists the current song or one you name - again to undo"""
         async with ctx.typing():
-            if args:
-                song = ' '.join(args)
+            if song:
+                song = song.strip()
             elif self.now_playing:
                 song = self.now_playing[0]
             else:
