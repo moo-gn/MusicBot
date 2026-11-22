@@ -37,20 +37,24 @@ async def search(query: str):
   :params: query - str
   """
 
-  #Add rule to check for audio
-  query = query + ' Audio'
-  #encode to URL safe 
-  query = quote_plus(query)
-
   #Fetch the HTML of the search page
-  url = f"https://www.youtube.com/results?search_query={query}"
   async with aiohttp.ClientSession() as session:
-    async with session.get(url) as resp:
-      html = await resp.text()
+    # ' Audio' biases the results towards audio uploads, but for some phrases
+    # youtube answers with a page holding no video results at all, so fall back
+    # to the bare query rather than reporting the song as missing.
+    for term in (query + ' Audio', query):
+      url = f"https://www.youtube.com/results?search_query={quote_plus(term)}"
+      async with session.get(url) as resp:
+        html = await resp.text()
 
-    #Parse it for the first suggestion link
-    parser = LinkParser()
-    parser.feed(html)
+      #Parse it for the first suggestion link
+      parser = LinkParser()
+      parser.feed(html)
+      if parser.link:
+        break
+    else:
+      raise LookupError(query)
+
     link = f"https://www.youtube.com/{parser.link}"
 
     #Parse the suggestion link for the title
@@ -61,6 +65,7 @@ async def search(query: str):
     title = parser.title
 
   return[title, link]
+
 
 if __name__ == "__main__":
     # pass
