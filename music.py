@@ -12,12 +12,12 @@ import yt_dlp as youtube_dl
 from discord import app_commands
 from discord.ext import commands
 from discord.ext.commands import Context
-from dataBase import (db_add_song, db_log_event, db_suggestions, random_songs,
-                      artist_songs, blacklist, get_blacklist)
+from dataBase import (db_add_song, db_log_event, db_suggestions, db_has_liked, db_unlike,
+                      db_blacklisted_links, random_songs, artist_songs, blacklist, get_blacklist)
 import embeds as qb
 from embed_paginator import Paginator
-from panel import NowPlayingPanel, pick_suggestions
-from ytdlpSource import YTDLPSource
+from panel import NowPlayingPanel, blend, pick_suggestions
+from ytdlpSource import YTDLPSource, related_songs
 from search_yt import search
 from lyricsgenius import Genius
 from genius_search import smart_clean_lyrics, chunk_lyrics
@@ -85,6 +85,7 @@ class Music(commands.Cog):
         self._panel = None           # the live NowPlayingPanel
         self._panel_msg = None       # the message it is attached to
         self._tasks = set()          # background work, held so it is not garbage collected
+        self._like_lock = asyncio.Lock()   # a double click must not like a song twice
 
     async def cog_before_invoke(self, ctx):
         await _defer(ctx)
@@ -292,18 +293,65 @@ class Music(commands.Cog):
             return
         self._panel, self._panel_msg = view, msg
         self._record(msg, 'play', song[0], requested_by)
-        self._spawn(self._fill_suggestions(view, msg, requester))
+        self._spawn(self._fill_suggestions(view, msg))
 
-    async def _fill_suggestions(self, view, msg, requester):
-        rows = await db_suggestions(requester.id if requester else None)
+    async def _fill_suggestions(self, view, msg):
+        """The shared dropdown: what the whole server has been playing, with
+        every third pick from YouTube's mix for the song on now."""
+        rows, related, blacklisted = await asyncio.gather(
+            db_suggestions(None), related_songs(view.song[1], self.bot.loop), db_blacklisted_links())
         if self._panel is not view:
-            return                      # the song changed while the query ran
-        playing = {view.song[1]} | {s[1] for s in self.queue}
-        view.set_suggestions(pick_suggestions(rows, playing))
+            return                      # the song changed while these ran
+        history = self._table_candidates(rows, self._queued_links() | {view.song[1]})
+        taken = self._queued_links() | {view.song[1]} | {c[1] for c in history} | blacklisted
+        youtube = []
+        for title, link in related:
+            if link not in taken:
+                taken.add(link)
+                youtube.append((title, link, '▶ YouTube mix for this song'))
+        view.suggest.load(blend(history, youtube))
         try:
             await msg.edit(view=view)
         except discord.HTTPException:
             log.warning("could not add suggestions to the panel", exc_info=True)
+
+    def _queued_links(self):
+        links = {s[1] for s in self.queue}
+        if self.now_playing:
+            links.add(self.now_playing[1])
+        return links
+
+    @staticmethod
+    def _table_candidates(rows, exclude):
+        """Every scored song as (title, link, note), in a weighted random order."""
+        return [(title, link, f'{recent}× in the last month' if recent else "from the server's history")
+                for title, link, _score, recent in pick_suggestions(rows, exclude, k=len(rows))]
+
+    async def personal_candidates(self, user):
+        """The "For you" dropdown: weighted towards what `user` requests."""
+        return self._table_candidates(await db_suggestions(user.id), self._queued_links())
+
+    # ------------------------------------------------------------------ likes
+
+    async def ensure_liked(self, interaction, title):
+        """Likes `title` for whoever clicked, unless they already have.
+        Returns 'already', 'liked', or None if the database can't be reached."""
+        song = self._clean(title)
+        if not song:
+            return None
+        async with self._like_lock:
+            liked = await db_has_liked(interaction.user.id, song)
+            if liked is None:
+                return None
+            if liked:
+                return 'already'
+            stored = await db_log_event(*self._event_args(
+                interaction.id, interaction.created_at, interaction.channel_id, 'like', title, interaction.user))
+            return 'liked' if stored else None
+
+    async def unlike(self, user, title):
+        async with self._like_lock:
+            return await db_unlike(user.id, self._clean(title))
 
     def _retire_panel(self):
         """Takes the controls off the current panel, in the background."""
@@ -362,17 +410,22 @@ class Music(commands.Cog):
         if not task.cancelled() and task.exception() is not None:
             log.error("background task failed", exc_info=task.exception())
 
+    @staticmethod
+    def _clean(title):
+        return _TAGS.sub("", title or "").strip()
+
+    def _event_args(self, event_id, when, channel_id, action, title, user):
+        return (event_id, when.strftime('%Y-%m-%d %H:%M:%S'), channel_id,
+                user.id if user else None,
+                (user.global_name or user.name) if user else None,
+                action, self._clean(title))
+
     def _log_event(self, event_id, when, channel_id, action, title, user):
         """Writes one play_events row in the background - never in the way of
         playback or a reply."""
-        song = _TAGS.sub("", title or "").strip()
-        if not song:
+        if not self._clean(title):
             return
-        self._spawn(db_log_event(
-            event_id, when.strftime('%Y-%m-%d %H:%M:%S'), channel_id,
-            user.id if user else None,
-            (user.global_name or user.name) if user else None,
-            action, song))
+        self._spawn(db_log_event(*self._event_args(event_id, when, channel_id, action, title, user)))
 
     def _record(self, message, action, title, user):
         """A play_events row for something the bot announced, keyed on the

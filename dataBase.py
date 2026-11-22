@@ -107,7 +107,7 @@ async def get_blacklist(ctx):
 # history - so the history and the live rows can overlap without double counts.
 async def db_log_event(message_id, ts, channel_id, user_id, user_name, action, song):
 	"""
-	Appends one row to play_events.
+	Appends one row to play_events. Returns whether it was stored.
 
 	Never raises: like db_add_song, playback must not depend on it.
 	"""
@@ -117,19 +117,62 @@ async def db_log_event(message_id, ts, channel_id, user_id, user_name, action, s
 				(message_id, ts, channel_id, user_id, user_name, action, song)
 			VALUES (%s, %s, %s, %s, %s, %s, %s);
 			""", (message_id, ts, channel_id, user_id, user_name, action, song))
+		return True
 	except Exception as e:
 		print(f"[DB] could not log {action} '{song}': {type(e).__name__}: {e}")
+		return False
+
+# A like is a state, not a tally: one per person and song, removed on unlike.
+async def db_has_liked(user_id, song):
+	"""
+	True or False, or None if the db is down.
+	"""
+	try:
+		row = await client.execute(
+			"SELECT 1 FROM play_events WHERE user_id=%s AND song=%s AND action='like' LIMIT 1;",
+			(user_id, song), fetch='one')
+		return row is not None
+	except Exception as e:
+		print(f"[DB] like lookup failed: {type(e).__name__}: {e}")
+		return None
+
+async def db_unlike(user_id, song):
+	"""
+	Removes a person's like of a song. Returns whether it worked.
+	"""
+	try:
+		await client.execute(
+			"DELETE FROM play_events WHERE user_id=%s AND song=%s AND action='like';",
+			(user_id, song))
+		return True
+	except Exception as e:
+		print(f"[DB] unlike failed: {type(e).__name__}: {e}")
+		return False
+
+async def db_blacklisted_links():
+	"""
+	Links of blacklisted songs, to keep them out of YouTube's suggestions too.
+	An empty set if the db is down.
+	"""
+	try:
+		return {row[0] for row in await client.execute(
+			"SELECT link FROM music WHERE blacklisted=1 AND link IS NOT NULL;", fetch='all')}
+	except Exception as e:
+		print(f"[DB] blacklist lookup failed: {type(e).__name__}: {e}")
+		return set()
 
 # Suggestions. Every deliberate request counts for all time, and one made in
 # the last RECENT_DAYS counts RECENT_BOOST more on top - with 9, about two
 # thirds of the dropdown comes from the last month and the rest from history.
-# The listener's own requests count PERSONAL_WEIGHT times, and skips count
-# against a song with the same weights. Queue advances and autoplay carry no
-# user and are left out: nobody chose them.
+# For "For you" the person's own requests count PERSONAL_WEIGHT times: at 10
+# only about a third of their list matches the server's (at 3 it was half).
+# Skips count against a song with the same weights. Queue advances and
+# autoplay carry no user and are left out: nobody chose them. The pool is
+# larger than the ten shown because each pick slides the next one in.
 RECENT_DAYS = 30
 RECENT_BOOST = 9
-PERSONAL_WEIGHT = 3
-SUGGESTION_POOL = 60
+PERSONAL_WEIGHT = 10
+SUGGESTION_POOL = 100
 
 async def db_suggestions(user_id=None):
 	"""

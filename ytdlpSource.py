@@ -1,6 +1,8 @@
 import asyncio
 import logging
 
+from urllib.parse import parse_qs, urlparse
+
 import discord
 import yt_dlp as youtube_dl
 
@@ -137,3 +139,45 @@ class YTDLPSource(discord.PCMVolumeTransformer):
 
         return await asyncio.wait_for(
             loop.run_in_executor(None, extract), timeout=timeout)
+
+
+# YouTube's "Mix" for a video is its autoplay radio. Fetched signed out it is
+# related to the song, not to anyone's account (with cookies the top ten had
+# 0-1 songs in common with it). Capped to its first page it takes ~1.5s;
+# uncapped, yt-dlp walks all ~2000 entries and takes half a minute.
+MIX_LIMIT = 25
+mix_options = {
+    'extract_flat': 'in_playlist',
+    'playlistend': MIX_LIMIT,
+    'skip_download': True,
+    'quiet': True,
+    'no_warnings': True,
+    'logger': _YTDLPLogger(),
+    'cachedir': False,
+    'source_address': '0.0.0.0',
+    'socket_timeout': 15,
+}
+
+
+async def related_songs(link, loop, timeout=EXTRACT_TIMEOUT):
+    """[(title, link)] from YouTube's mix for the video at `link`, or [] if
+    there is none or it can't be fetched. Never raises."""
+    video_id = parse_qs(urlparse(link or '').query).get('v', [None])[0]
+    if not video_id:
+        return []
+
+    def extract():
+        with youtube_dl.YoutubeDL(mix_options) as ydl:
+            return ydl.extract_info(
+                f"https://www.youtube.com/watch?v={video_id}&list=RD{video_id}", download=False)
+
+    try:
+        info = await asyncio.wait_for(loop.run_in_executor(None, extract), timeout=timeout)
+    except Exception:
+        log.warning("youtube mix unavailable for %s", link, exc_info=True)
+        return []
+    songs = []
+    for entry in (info or {}).get('entries') or []:
+        if entry and entry.get('id') and entry.get('title') and entry['id'] != video_id:
+            songs.append((entry['title'], f"https://www.youtube.com/watch?v={entry['id']}"))
+    return songs
