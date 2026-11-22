@@ -18,90 +18,86 @@ client = AsyncClient(
 							keepalive_interval=30,
 						)
 
+DB_UNREACHABLE = "**[DATABASE]** couldn't reach the database, try again in a moment"
 
 
 async def db_add_song(song: str, link: str,):
 	"""
-	Adds a song to the database. If the song exists it increments its uses by 1 
-	"""
-	# Init the cursor and database
-	cursor, con = await client.get_cursor()
+	Adds a song to the database. If the song exists it increments its uses by 1
 
+	Never raises: playback must not depend on the database being up.
+	"""
 	try:
-		await cursor.execute("""
+		await client.execute("""
 			INSERT INTO music (song, uses, link)
 			VALUES (%s, 1, %s)
 			ON DUPLICATE KEY UPDATE uses = uses + 1;
 			""", (song, link))
 	except Exception as e:
-		print(e)
-	finally:
-		# Close the database
-		await cursor.close()
-		client.pool.release(con)
+		print(f"[DB] could not record '{song}': {type(e).__name__}: {e}")
 
-# Intilizie cursor and db
 async def random_songs(ctx, amount = 5):
-	cursor, con = await client.get_cursor()
+	"""
+	Returns up to `amount` random [song, link] pairs, or [] if the db is down.
+	"""
 	try:
-		await cursor.execute("SELECT song,link FROM music WHERE uses > 5 AND blacklisted=0 ORDER BY rand() LIMIT %s;", (amount,))
-	except:
-		await ctx.send(embed=qb.send_msg('**[ERROR 404]** Invalid number'))
-	finally:
-		# Close the database
-		data = await cursor.fetchall()  
-		await cursor.close()
-		client.pool.release(con)
-		return list(data)
+		return await client.execute(
+			"SELECT song,link FROM music WHERE uses > 2 AND blacklisted=0 ORDER BY rand() LIMIT %s;",
+			(amount,), fetch='all')
+	except Exception as e:
+		print(f"[DB] random_songs failed: {type(e).__name__}: {e}")
+		await ctx.send(embed=qb.send_msg(DB_UNREACHABLE))
+		return []
 	
 async def artist_songs(ctx, msg, amount = 10):
-	cursor, con = await client.get_cursor()
-	try:         
-		# #Select all the current data in the database and display it         
-		await cursor.execute("SELECT song,link FROM music WHERE song LIKE %s ORDER BY rand() LIMIT %s;", (f"%{msg}%", amount))         
-	except Exception as e:
-		print(e)
-		await ctx.send(embed=qb.send_msg('**[ERROR 404]** Invalid name'))      
-	finally:
-		data = await cursor.fetchall()
-		await cursor.close()
-		client.pool.release(con)
-		if not data:
-			await ctx.send(embed=qb.send_msg('**[ERROR 404]** artist not found'))
-		else:
-			return list(data)
-		
-async def blacklist(ctx, msg):
-	cursor, con = await client.get_cursor()
-
+	"""
+	Returns up to `amount` [song, link] pairs for an artist, or [] if none.
+	"""
 	try:
-		await cursor.execute("SELECT blacklisted FROM music WHERE song=%s;", (msg,))
-		result = await cursor.fetchone()
+		data = await client.execute(
+			"SELECT song,link FROM music WHERE song LIKE %s ORDER BY rand() LIMIT %s;",
+			(f"%{msg}%", amount), fetch='all')
+	except Exception as e:
+		print(f"[DB] artist_songs failed: {type(e).__name__}: {e}")
+		await ctx.send(embed=qb.send_msg(DB_UNREACHABLE))
+		return []
+
+	if not data:
+		await ctx.send(embed=qb.send_msg('**[ERROR 404]** artist not found'))
+	return data
+
+async def blacklist(ctx, msg):
+	"""
+	Toggles the blacklist flag of a song.
+	"""
+	try:
+		result = await client.execute(
+			"SELECT blacklisted FROM music WHERE song=%s;", (msg,), fetch='one')
 		if not result:
 			await ctx.send(embed=qb.send_msg(f"{msg} doesn't exist in The Database"))
 			return
-		
+
 		blacklisted = result[0] ^ 1
-		await cursor.execute("UPDATE music SET blacklisted=%s WHERE song=%s;", (blacklisted, {msg}))
-		if blacklisted:
-			await ctx.send(embed=qb.send_msg(f"Blacklisted {msg}!"))
-		else:
-			await ctx.send(embed=qb.send_msg(f"removed {msg} from Blacklist!"))		
+		await client.execute(
+			"UPDATE music SET blacklisted=%s WHERE song=%s;", (blacklisted, msg))
 	except Exception as e:
-		await ctx.send(embed=qb.send_msg(f'**[Unkown ERROR]** {e}'))     
-	finally:
-		await cursor.close()
-		client.pool.release(con)
+		print(f"[DB] blacklist failed: {type(e).__name__}: {e}")
+		await ctx.send(embed=qb.send_msg(DB_UNREACHABLE))
+		return
+
+	if blacklisted:
+		await ctx.send(embed=qb.send_msg(f"Blacklisted {msg}!"))
+	else:
+		await ctx.send(embed=qb.send_msg(f"removed {msg} from Blacklist!"))
 
 async def get_blacklist(ctx):
-	cursor, con = await client.get_cursor()
+	"""
+	Returns every blacklisted song, or [] if the db is down.
+	"""
 	try:
-		await cursor.execute(f"select song FROM music WHERE blacklisted=1 ORDER BY song;")
+		return await client.execute(
+			"SELECT song FROM music WHERE blacklisted=1 ORDER BY song;", fetch='all')
 	except Exception as e:
-		await ctx.send(embed=qb.send_msg(f'**[Unkown ERROR]** {e}'))      
-	finally:
-		# Close the database
-		data = await cursor.fetchall()  
-		await cursor.close()
-		client.pool.release(con)
-		return list(data)
+		print(f"[DB] get_blacklist failed: {type(e).__name__}: {e}")
+		await ctx.send(embed=qb.send_msg(DB_UNREACHABLE))
+		return []
