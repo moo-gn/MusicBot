@@ -1,7 +1,9 @@
 # This example requires the 'message_content' privileged intent to function.
 
 import asyncio
+import logging
 import random
+import time
 import yt_dlp as youtube_dl
 from discord.ext import commands
 from discord.ext.commands import Context
@@ -12,6 +14,12 @@ from ytdlpSource import YTDLPSource
 from search_yt import search
 from lyricsgenius import Genius
 from genius_search import smart_clean_lyrics, chunk_lyrics
+
+log = logging.getLogger("musicbot.music")
+
+# A track that ends this fast did not really play: ffmpeg failing to open
+# the stream is reported to us as a normal end-of-song.
+MIN_PLAYBACK_SECONDS = 5
 # Suppress noise about console usage from errors
 # youtube_dl.utils.bug_reports_message = lambda: ''
 #excluded_terms=['spotify', 'top hits', 'Release Calendar', 'Best Songs', 'Genius Picks']
@@ -26,6 +34,10 @@ class Music(commands.Cog):
         self.loop = False
         self.auto_play = False
         self.is_playing = False
+        self._song_started = 0.0
+        self._skip_requested = False
+        self._prefetch = None        # (link, data) for the song at the head of the queue
+        self._prefetch_task = None
 
     @commands.command(aliases=['j'])
     async def join(self, ctx : Context):
@@ -48,8 +60,18 @@ class Music(commands.Cog):
             
             if not self.is_playing:
                 self.is_playing = True
-                player = await YTDLPSource.from_url(info[1], loop=self.bot.loop)
-                ctx.voice_client.play(player, after=lambda x: asyncio.run_coroutine_threadsafe(self.play_after(ctx),self.bot.loop))
+                try:
+                    player = await YTDLPSource.from_url(info[1], loop=self.bot.loop)
+                    ctx.voice_client.play(player, after=lambda error: self._on_song_end(ctx, error))
+                    self._song_started = time.monotonic()
+                    self._schedule_prefetch()
+                except Exception:
+                    # The flag must never stay set on a failure: every later
+                    # request would be queued and nothing would ever fetch again.
+                    self.is_playing = False
+                    log.exception("could not start '%s' (%s)", info[0], info[1])
+                    await ctx.send(embed=qb.send_msg(f"Couldn't start **{info[0]}** - try again"))
+                    return
                 await ctx.send(embed=qb.send_msg(f'Now playing: **{info[0]}** {loop_tag}'))
                 self.now_playing = [info[0],info[1]]
                 await db_add_song(song=info[0], link=info[1])
@@ -59,10 +81,89 @@ class Music(commands.Cog):
 
             else:
                 self.queue.append([info[0],info[1]])
+                self._schedule_prefetch()
                 await ctx.send(embed=qb.send_msg(f'Added **{info[0]}** to queue {loop_tag}'))
             
 
-    async def play_after(self, ctx:Context):
+    def _on_song_end(self, ctx: Context, error=None):
+        """`after=` callback. Runs on the audio thread, so it must not block."""
+        if error:
+            log.error("ffmpeg playback error: %r", error)
+
+        played = time.monotonic() - self._song_started if self._song_started else None
+        skipped, self._skip_requested = self._skip_requested, False
+        self._song_started = 0.0
+
+        voice = ctx.voice_client
+        if (not skipped and played is not None and played < MIN_PLAYBACK_SECONDS
+                and self.now_playing and voice is not None and voice.is_connected()):
+            # ffmpeg exiting straight away is handed to us as a normal
+            # end-of-song, so a dead stream url looks like a one second track.
+            # Diagnostics only - short songs are legitimate, so this never
+            # changes what plays next.
+            log.warning("'%s' ended after %.1fs - check for a dead stream url",
+                        self.now_playing[0], played)
+
+        future = asyncio.run_coroutine_threadsafe(self.play_after(ctx), self.bot.loop)
+        # A concurrent.futures.Future never reports an unretrieved exception,
+        # so without this callback every failure in play_after is invisible.
+        future.add_done_callback(self._report_play_after)
+
+    def _schedule_prefetch(self):
+        """Extract the next song while the current one plays, so the handover is
+        instant. The cache is keyed by link, so a reshuffled queue simply misses
+        and falls back to a normal fetch - there is nothing to invalidate."""
+        if self._prefetch_task and not self._prefetch_task.done():
+            return
+        if not self.queue:
+            return
+        link = self.queue[0][1]
+        if self._prefetch and self._prefetch[0] == link:
+            return
+        self._prefetch_task = self.bot.loop.create_task(self._prefetch_next(link))
+
+    async def _prefetch_next(self, link):
+        try:
+            data = await YTDLPSource.fetch_data(link, loop=self.bot.loop)
+        except Exception:
+            # Nothing to recover: the real fetch will report it properly.
+            log.warning("prefetch failed for %s", link, exc_info=True)
+            return
+        self._prefetch = (link, data)
+        log.debug("prefetched '%s'", data.get('title'))
+
+    async def _make_player(self, link):
+        if self._prefetch and self._prefetch[0] == link:
+            data, self._prefetch = self._prefetch[1], None
+            log.debug("using prefetched stream for %s", link)
+            return YTDLPSource.from_data(data)
+        return await YTDLPSource.from_url(link, loop=self.bot.loop)
+
+    def _report_play_after(self, future):
+        try:
+            future.result()
+        except Exception:
+            log.exception("play_after failed")
+
+    async def play_after(self, ctx: Context):
+        try:
+            await self._play_after(ctx)
+        except Exception:
+            self.is_playing = False
+            voice = ctx.voice_client
+            if voice is None or not voice.is_connected():
+                # Pulled out of voice mid-handover. Not a fault, and the queue
+                # has already been cleared by on_voice_state_update.
+                log.info("stopped: no longer connected to voice")
+                return
+            log.exception("play_after failed; releasing the playing flag")
+            try:
+                await ctx.send(embed=qb.send_msg(
+                    "Something went wrong picking the next song - use `.p` to start again"))
+            except Exception:
+                log.exception("could not report the play_after failure to the channel")
+
+    async def _play_after(self, ctx:Context):
         async with ctx.typing():
             if self.queue:
                 self.is_playing = True
@@ -70,14 +171,20 @@ class Music(commands.Cog):
                 if self.loop:
                     self.queue.append(song)
                 try:
-                    player = await YTDLPSource.from_url(song[1], loop=self.bot.loop)
-                except youtube_dl.utils.DownloadError:
+                    player = await self._make_player(song[1])
+                except (youtube_dl.utils.DownloadError, asyncio.TimeoutError):
+                    log.warning("fetch failed for '%s' (%s)", song[0], song[1], exc_info=True)
                     await ctx.send(embed=qb.send_msg(f"'**{song[0]}**' is unavailable retrying with another song!"))
                     song = await random_songs(ctx, 1)
+                    if not song:
+                        self.is_playing = False
+                        return
                     self.queue.extend(song)
-                    await self.play_after(ctx)
+                    return await self.play_after(ctx)
                 
-                ctx.voice_client.play(player, after=lambda x: asyncio.run_coroutine_threadsafe(self.play_after(ctx),self.bot.loop))
+                ctx.voice_client.play(player, after=lambda error: self._on_song_end(ctx, error))
+                self._song_started = time.monotonic()
+                self._schedule_prefetch()
                 loop_tag = " 🔁" if self.loop else ""
                 autoplay_tag = " 🤖" if self.auto_play else ""
                 await ctx.send(embed=qb.send_msg(f'Now playing: **{song[0]}** {autoplay_tag}{loop_tag}'))
@@ -86,6 +193,10 @@ class Music(commands.Cog):
 
             elif self.auto_play:
                 song = await random_songs(ctx, 1)
+                if not song:
+                    # database unreachable - stop instead of recursing forever
+                    self.is_playing = False
+                    return
                 self.queue.extend(song)
                 await self.play_after(ctx)
             else:
@@ -97,19 +208,13 @@ class Music(commands.Cog):
         """Plays a song next (adds it to the top of the queue)"""
         async with ctx.typing():
             if not self.is_playing:
-                await ctx.send(embed=qb.send_msg(f'Nothing is playing'))
-            
+                return await ctx.send(embed=qb.send_msg(f'Nothing is playing'))
+
             info = await search(query)
             self.queue.insert(0, info)
+            self._schedule_prefetch()
 
             await ctx.send(embed=qb.send_msg(f'**{info[0]}** will play next'))
-
-    @commands.command(aliases=['c'])
-    async def current(self, ctx: Context):
-        """
-        Prints the song that is currently playing.
-        """
-        await ctx.send(embed=qb.send_msg(f'**{self.currently_playing[0]}** is currently playing'))
 
     @commands.command(aliases=['s'])
     async def skip(self, ctx: Context):
@@ -120,6 +225,7 @@ class Music(commands.Cog):
             return await ctx.send(embed=qb.send_msg("Nothing is playing right now."))
         
         await ctx.send(embed=qb.send_msg('Skipped!'))
+        self._skip_requested = True
         ctx.voice_client.stop()
 
     @commands.command()
@@ -131,9 +237,8 @@ class Music(commands.Cog):
         await ctx.send(embed=qb.send_msg("Queue loop turned {status}".format(status="on 🔁" if self.loop else "off ▶️")))
         if self.loop and ctx.voice_client.is_playing():
             self.queue.append(self.now_playing)
-        if not self.loop:
-            if self.now_playing == self.queue[0]:
-                self.queue.pop(0)
+        if not self.loop and self.queue and self.now_playing == self.queue[0]:
+            self.queue.pop(0)
 
     @commands.command(aliases=['queue','q'])
     async def list(self, ctx: Context):
@@ -168,8 +273,8 @@ class Music(commands.Cog):
         try:
             song = self.queue.pop(int(message)-1)
             await ctx.send(embed=qb.removed_song(song[0]))
-        except IndexError: 
-            await ctx.send(embed=qb.send_msg("Index error"))
+        except (IndexError, ValueError):
+            await ctx.send(embed=qb.send_msg("Give me a position in the queue, like `.rm 3`"))
 
     @commands.command(aliases=['ps'])
     async def playskip(self, ctx: Context, *, message: str):
@@ -180,6 +285,7 @@ class Music(commands.Cog):
             song = self.queue.pop(int(message)-1)
             self.queue.insert(0, song)
             await ctx.send(embed=qb.send_msg(f"Skipped to {int(message)}. **{song[0]}**!"))
+            self._skip_requested = True
             ctx.voice_client.stop()
         except Exception as e:
             print(f"⚠️ Error: {e}")
@@ -200,7 +306,7 @@ class Music(commands.Cog):
         Pauses audio playing
         """
         await ctx.send(embed=qb.send_msg('Stopped playing')) 
-        await ctx.voice_client.pause() 
+        ctx.voice_client.pause()
 
     @commands.command(aliases=['continue'])
     async def resume(self, ctx: Context):
@@ -208,7 +314,7 @@ class Music(commands.Cog):
         Resumes audio playing
         """
         await ctx.send(embed=qb.send_msg('Resumed playing'))
-        await ctx.voice_client.resume() 
+        ctx.voice_client.resume()
 
     @commands.command()
     async def prandy(self, ctx: Context, message: str = None):
@@ -306,6 +412,11 @@ class Music(commands.Cog):
     async def leave(self, ctx):
         """Stops and disconnects the bot from voice"""
 
+        # Leaving on purpose is an immediate reset - no waiting on the
+        # voice state handler to decide whether the drop was real.
+        self.queue.clear()
+        self.is_playing = False
+        self._prefetch = None
         await ctx.voice_client.disconnect()
 
     #precondition checks
