@@ -52,20 +52,30 @@ def rank_candidates(history, related, exclude_links, exclude_titles=()):
     replacement with chances that follow the scores (Efraimidis-Spirakis):
     the order changes every time but leans the way the scores do. Songs
     playing or queued are left out by link and by title, and a song
-    offered under two uploads appears once."""
+    offered under two uploads appears once. One upload stored under two
+    titles (a replaced dead link, a renamed copy) is one song: its titles'
+    scores add up."""
     seen = set(exclude_links)
     seen_keys = {k for k in map(song_key, exclude_titles) if k}
     mix_links = {link for _title, link in related}
     mix_keys = {k for k in (song_key(title) for title, _link in related) if k}
     rows = []
+    by_link = {}
     for title, link, score, note in history:
+        if not title or score <= 0:
+            continue
+        if link in by_link:
+            by_link[link][2] += float(score)
+            continue
         key = song_key(title)
-        if not title or score <= 0 or link in seen or (key and key in seen_keys):
+        if link in seen or (key and key in seen_keys):
             continue
         seen.add(link)
         if key:
             seen_keys.add(key)
-        rows.append([title, link, float(score), note, key])
+        row = [title, link, float(score), note, key]
+        rows.append(row)
+        by_link[link] = row
     average = sum(r[2] for r in rows) / len(rows) if rows else 1.0
     for row in rows:
         if row[1] in mix_links or (row[4] and row[4] in mix_keys):
