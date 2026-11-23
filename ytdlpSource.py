@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 
 from urllib.parse import parse_qs, urlparse
 
@@ -183,6 +184,55 @@ mix_options = {
     'source_address': '0.0.0.0',
     'socket_timeout': 15,
 }
+
+
+# YouTube's own words for a video that is gone for good. Refusals that pass -
+# rate limits ("try again later"), sign-in and bot checks, network errors -
+# never count, or a working link would be offered for replacement.
+_GONE = re.compile(r"video unavailable|private video|has been removed|no longer available"
+                   r"|account associated with this video has been terminated"
+                   r"|not made this video available in your country", re.I)
+_PASSING = re.compile(r"try again later|rate.limit|sign in|captcha|not a bot|http error"
+                      r"|timed out|blocked", re.I)
+
+
+def is_gone(error):
+    """True when an error from fetch_data says the video itself is gone, as
+    opposed to YouTube refusing us for now."""
+    if not isinstance(error, youtube_dl.utils.DownloadError):
+        return False
+    message = str(error)
+    if re.search(r"\bPrivate video\b", message):
+        return True     # its message says "sign in if you've been granted access"
+    return bool(_GONE.search(message)) and not _PASSING.search(message)
+
+
+SEARCH_RESULTS = 5
+
+
+async def search_videos(query, loop, limit=SEARCH_RESULTS, timeout=EXTRACT_TIMEOUT):
+    """[(title, link, channel, duration)] for a YouTube search, or [] - never
+    raises. Signed out first; with cookies when that finds nothing, because
+    YouTube hides results for explicit words from signed-out searches."""
+    signed_out = {**mix_options, 'playlistend': limit}
+
+    def extract(options):
+        with youtube_dl.YoutubeDL(options) as ydl:
+            return ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+
+    for options in (signed_out, {**signed_out, 'cookiesfrombrowser': (COOKIE_BROWSER,)}):
+        try:
+            info = await asyncio.wait_for(loop.run_in_executor(None, extract, options), timeout=timeout)
+        except Exception:
+            log.warning("youtube search failed for %r", query, exc_info=True)
+            continue
+        results = [(entry['title'], f"https://www.youtube.com/watch?v={entry['id']}",
+                    entry.get('channel') or entry.get('uploader') or '', entry.get('duration'))
+                   for entry in (info or {}).get('entries') or []
+                   if entry and entry.get('id') and entry.get('title')]
+        if results:
+            return results
+    return []
 
 
 async def related_songs(link, loop, timeout=EXTRACT_TIMEOUT):

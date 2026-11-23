@@ -23,6 +23,7 @@ import embeds as qb
 log = logging.getLogger("musicbot.panel")
 
 SUGGESTIONS_SHOWN = 10
+REPLACE_TIMEOUT = 30 * 60    # how long a dead song's replacement list stays open
 YOUTUBE_NOTE = '▶ YouTube mix for this song'
 # Two signals make up a list: the people (their history, as scored rows) and
 # the song itself (YouTube's mix for what is playing). A song with both - the
@@ -202,6 +203,54 @@ class LikeView(discord.ui.View):
         if ok:
             self._show(not self.liked)
         await interaction.edit_original_response(embed=like_embed(self.title, self.liked, ok=ok), view=self)
+
+    async def on_error(self, interaction, error, item):
+        await _report_error(interaction, error, item)
+
+
+class ReplaceLink(discord.ui.View):
+    """Offered when a song's link is confirmed dead: YouTube's results for its
+    title. Whoever asked for the song picks (anyone, when nobody did - an
+    autoplay or random pick); the pick plays next and becomes the song's link
+    in the database, so it never breaks again."""
+
+    def __init__(self, cog, song, results):
+        super().__init__(timeout=REPLACE_TIMEOUT)
+        self.cog, self.song, self.results = cog, song, results
+        requester = song[2] if len(song) > 2 else None
+        self.requester = requester if hasattr(requester, 'id') else None
+        self.message = None
+        self.choice = discord.ui.Select(placeholder='Pick the right upload', options=[
+            discord.SelectOption(
+                label=title[:100], value=str(i),
+                description=' · '.join(p for p in (channel, qb._clock(duration)) if p)[:100] or None)
+            for i, (title, _link, channel, duration) in enumerate(results)])
+        self.choice.callback = self.picked
+        self.add_item(self.choice)
+
+    async def interaction_check(self, interaction):
+        if self.requester is None or interaction.user.id == self.requester.id:
+            return True
+        await interaction.response.send_message(embed=qb.send_msg(
+            f'Only {self.requester.mention} can pick this one - they asked for it'), ephemeral=True)
+        return False
+
+    async def picked(self, interaction):
+        title, link, _channel, _duration = self.results[int(self.choice.values[0])]
+        self.stop()
+        await interaction.response.edit_message(embed=qb.send_msg(
+            f"🔗 {interaction.user.mention} replaced **{self.song[0]}**'s dead link with **{title}**"), view=None)
+        if await self.cog.replace_link(self.song, link) is None:
+            await interaction.followup.send(embed=qb.send_msg(
+                "Couldn't save the new link to the database - playing it anyway"), ephemeral=True)
+        await self.cog.queue_suggestion(interaction, self.song[0], link, play_next=True)
+
+    async def on_timeout(self):
+        if self.message is not None:
+            try:
+                await self.message.edit(view=None)
+            except discord.HTTPException:
+                pass
 
     async def on_error(self, interaction, error, item):
         await _report_error(interaction, error, item)

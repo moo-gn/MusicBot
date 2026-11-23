@@ -15,11 +15,11 @@ from discord.ext import commands
 from discord.ext.commands import Context
 from dataBase import (db_add_song, db_log_event, db_listener_suggestions, db_suggestions,
                       db_has_liked, db_unlike, db_blacklisted_links, random_songs,
-                      artist_songs, blacklist, get_blacklist)
+                      artist_songs, blacklist, get_blacklist, db_replace_link)
 import embeds as qb
 from embed_paginator import Paginator
-from panel import NowPlayingPanel, rank_candidates
-from ytdlpSource import YTDLPSource, related_songs
+from panel import NowPlayingPanel, ReplaceLink, rank_candidates
+from ytdlpSource import YTDLPSource, related_songs, search_videos, is_gone
 from search_yt import search
 from lyricsgenius import Genius
 from genius_search import smart_clean_lyrics, chunk_lyrics
@@ -157,12 +157,15 @@ class Music(commands.Cog):
             ctx.voice_client.play(player, after=lambda error: self._on_song_end(playback, error))
             self._playing(player)
             self._schedule_prefetch()
-        except Exception:
+        except Exception as error:
             # The flag must never stay set on a failure: every later
             # request would be queued and nothing would ever fetch again.
             self.is_playing = False
             log.exception("could not start '%s' (%s)", song[0], song[1])
-            await ctx.send(embed=qb.send_msg(f"Couldn't start **{song[0]}** - try again"))
+            if is_gone(error):
+                self._spawn(self._offer_replacement(_ChannelContext(ctx), song, "Couldn't start"))
+            else:
+                await ctx.send(embed=qb.send_msg(f"Couldn't start **{song[0]}** - try again"))
             return
         self.now_playing = song
         self._recent.append((song[0], song[1]))
@@ -297,9 +300,12 @@ class Music(commands.Cog):
                     self.queue.append(song)
                 try:
                     player = await self._make_player(song[1])
-                except (youtube_dl.utils.DownloadError, asyncio.TimeoutError):
+                except (youtube_dl.utils.DownloadError, asyncio.TimeoutError) as error:
                     log.warning("fetch failed for '%s' (%s)", song[0], song[1], exc_info=True)
-                    await ctx.send(embed=qb.send_msg(f"'**{song[0]}**' is unavailable retrying with another song!"))
+                    if is_gone(error):
+                        self._spawn(self._offer_replacement(ctx, song, "Skipped"))
+                    else:
+                        await ctx.send(embed=qb.send_msg(f"'**{song[0]}**' is unavailable retrying with another song!"))
                     song = await random_songs(ctx, 1)
                     if not song:
                         self.is_playing = False
@@ -483,6 +489,39 @@ class Music(commands.Cog):
         async with self._like_lock:
             return await db_unlike(user.id, self._clean(title))
 
+    async def _offer_replacement(self, ctx, song, what_happened):
+        """`song`'s link is confirmed dead (YouTube says the video is gone):
+        search its title and let whoever asked for it pick the right upload."""
+        results = [r for r in await search_videos(song[0], self.bot.loop) if r[1] != song[1]]
+        log.info("'%s' (%s) is gone from YouTube; offering %d replacements",
+                 song[0], song[1], len(results))
+        if not results:
+            await ctx.send(embed=qb.send_msg(
+                f"{what_happened} **{song[0]}** - its video is gone from YouTube, "
+                "and searching its title found nothing to replace it with"))
+            return
+        view = ReplaceLink(self, song, results)
+        who = view.requester.mention if view.requester else 'Anyone'
+        view.message = await ctx.send(embed=qb.send_msg(
+            f"{what_happened} **{song[0]}** - its video is gone from YouTube.\n"
+            f"{who}: pick the right upload below and it plays next, "
+            "and replaces the dead link for good."), view=view)
+
+    async def replace_link(self, song, link):
+        """Swaps a dead link for `link` in the database and in the queue.
+        Returns how many stored songs changed, or None if the db is down."""
+        dead = song[1]
+        changed = await db_replace_link(dead, link)
+        log.info("replaced dead link %s with %s (%s songs)", dead, link, changed)
+        if self.loop:
+            # the pick takes the dead copy's place in the loop
+            self.queue[:] = [s for s in self.queue if s[1] != dead]
+        else:
+            for queued in self.queue:
+                if queued[1] == dead:
+                    queued[1] = link
+        return changed
+
     def _idle_panel(self):
         """The queue ran out: the panel stays live as a way to start again,
         without the buttons that need a song playing."""
@@ -525,18 +564,22 @@ class Music(commands.Cog):
             return
         view.stop()
 
-    async def queue_suggestion(self, interaction, title, link):
-        """A pick from a suggestions dropdown: queued like `.p`, minus the
-        search - or, when nothing is playing, started straight away, joining
-        the picker's voice channel if the bot is not in one."""
+    async def queue_suggestion(self, interaction, title, link, play_next=False):
+        """A pick from a suggestions dropdown: queued like `.p` (like `.pn`
+        with play_next), minus the search - or, when nothing is playing,
+        started straight away, joining the picker's voice channel if the bot
+        is not in one."""
         song = [title, link, interaction.user]
         if self.is_playing:
-            self.queue.append(song)
+            if play_next:
+                self.queue.insert(0, song)
+            else:
+                self.queue.append(song)
             self._schedule_prefetch()
             loop_tag = " 🔁" if self.loop else ""
-            msg = await interaction.followup.send(
-                embed=qb.send_msg(f'Added **{title}** to queue {loop_tag}'), wait=True)
-            self._record(msg, 'queue', title, interaction.user)
+            text = f'**{title}** will play next' if play_next else f'Added **{title}** to queue {loop_tag}'
+            msg = await interaction.followup.send(embed=qb.send_msg(text), wait=True)
+            self._record(msg, 'next' if play_next else 'queue', title, interaction.user)
             return
 
         voice = interaction.guild.voice_client

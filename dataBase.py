@@ -92,6 +92,18 @@ async def blacklist(ctx, msg):
 	else:
 		await ctx.send(embed=qb.send_msg(f"removed {msg} from Blacklist!"))
 
+async def db_replace_link(old_link, new_link):
+	"""
+	Points every song stored with the dead `old_link` at `new_link`. Returns
+	how many songs changed, or None if the db is down.
+	"""
+	try:
+		return await client.execute(
+			"UPDATE music SET link=%s WHERE link=%s;", (new_link, old_link))
+	except Exception as e:
+		print(f"[DB] could not replace link {old_link}: {type(e).__name__}: {e}")
+		return None
+
 async def get_blacklist(ctx):
 	"""
 	Returns every blacklisted song, or [] if the db is down.
