@@ -52,7 +52,7 @@ try:
     from goggins import strokes_thumbnail      # delete goggins.py to turn it off
 except ImportError:
     def strokes_thumbnail(title, data):
-        return None
+        return None, None
 
 
 class _ChannelContext:
@@ -358,11 +358,12 @@ class Music(commands.Cog):
         tags = "  ".join(t for t, on in (("🔁 loop", self.loop), ("🤖 autoplay", self.auto_play)) if on)
         self._retire_panel()
         try:
-            thumbnail = strokes_thumbnail(song[0], player.data) or player.data.get('thumbnail')
+            thumbnail, picture = strokes_thumbnail(song[0], player.data)
             embed = qb.now_playing(song[0], song[1], player.data.get('duration'), requester,
-                                   thumbnail, tags)
+                                   thumbnail or player.data.get('thumbnail'), tags)
             view = NowPlayingPanel(self, song)
-            msg = await ctx.send(embed=embed, view=view)
+            extra = {'file': picture} if picture else {}
+            msg = await ctx.send(embed=embed, view=view, **extra)
         except Exception:
             log.exception("could not post the now playing panel for '%s'", song[0])
             try:
