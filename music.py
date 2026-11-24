@@ -48,6 +48,13 @@ AUTOPLAY_LABEL = '🤖 autoplay'      # shown as "Requested by" on its picks
 _TAGS = re.compile(r"[\U0001F000-\U0001FAFF☀-➿️‍]+")
 
 
+try:
+    from goggins import strokes_thumbnail      # delete goggins.py to turn it off
+except ImportError:
+    def strokes_thumbnail(title, data):
+        return None
+
+
 class _ChannelContext:
     """What playback needs from a ctx, bound to the channel instead of the
     command. Songs after the first are announced long after the command ran,
@@ -351,8 +358,9 @@ class Music(commands.Cog):
         tags = "  ".join(t for t, on in (("🔁 loop", self.loop), ("🤖 autoplay", self.auto_play)) if on)
         self._retire_panel()
         try:
+            thumbnail = strokes_thumbnail(song[0], player.data) or player.data.get('thumbnail')
             embed = qb.now_playing(song[0], song[1], player.data.get('duration'), requester,
-                                   player.data.get('thumbnail'), tags)
+                                   thumbnail, tags)
             view = NowPlayingPanel(self, song)
             msg = await ctx.send(embed=embed, view=view)
         except Exception:
