@@ -577,7 +577,9 @@ class Music(commands.Cog):
                 self.queue.append(song)
             self._schedule_prefetch()
             loop_tag = " 🔁" if self.loop else ""
-            text = f'**{title}** will play next' if play_next else f'Added **{title}** to queue {loop_tag}'
+            who = interaction.user.mention     # a list pick has no command message to show who
+            text = (f'{who} picked **{title}** to play next' if play_next
+                    else f'{who} added **{title}** to queue {loop_tag}')
             embed = qb.send_msg(text)
             source = interaction.message
             if source is not None and source.flags.ephemeral:
