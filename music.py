@@ -578,7 +578,14 @@ class Music(commands.Cog):
             self._schedule_prefetch()
             loop_tag = " 🔁" if self.loop else ""
             text = f'**{title}** will play next' if play_next else f'Added **{title}** to queue {loop_tag}'
-            msg = await interaction.followup.send(embed=qb.send_msg(text), wait=True)
+            embed = qb.send_msg(text)
+            source = interaction.message
+            if source is not None and source.flags.ephemeral:
+                # A followup would show everyone a reply to a message only the
+                # picker can see ("Original message was deleted").
+                msg = await interaction.channel.send(embed=embed)
+            else:
+                msg = await interaction.followup.send(embed=embed, wait=True)
             self._record(msg, 'next' if play_next else 'queue', title, interaction.user)
             return
 
