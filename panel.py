@@ -123,6 +123,26 @@ async def _report_error(interaction, error, item):
         pass
 
 
+def in_the_call(interaction):
+    """Whether the clicker is in the bot's voice channel - or, when the bot is
+    in none, in any voice channel (a pick then joins theirs). Keeps people who
+    are not listening from driving the music."""
+    voice = interaction.guild.voice_client if interaction.guild else None
+    where = getattr(getattr(interaction.user, 'voice', None), 'channel', None)
+    if voice is None or not voice.is_connected() or voice.channel is None:
+        return where is not None
+    return where is not None and where.id == voice.channel.id
+
+
+async def _not_in_the_call(interaction):
+    voice = interaction.guild.voice_client if interaction.guild else None
+    channel = getattr(voice, 'channel', None)
+    text = (f'Only people in **{channel.name}** can use this - join it first'
+            if channel is not None else 'Join a voice channel first')
+    await interaction.response.send_message(embed=qb.send_msg(text), ephemeral=True)
+    return False
+
+
 class SuggestionSelect(discord.ui.Select):
     """A dropdown over (title, link, note) candidates. Ten are shown at a time;
     each pick is queued and the next candidate slides in, so it keeps offering
@@ -185,6 +205,9 @@ class PersonalSuggestions(discord.ui.View):
         self.add_item(self.suggest)
         self.suggest.load(candidates)
 
+    async def interaction_check(self, interaction):
+        return in_the_call(interaction) or await _not_in_the_call(interaction)
+
     async def on_error(self, interaction, error, item):
         await _report_error(interaction, error, item)
 
@@ -239,6 +262,8 @@ class ReplaceLink(discord.ui.View):
         self.add_item(self.choice)
 
     async def interaction_check(self, interaction):
+        if not in_the_call(interaction):
+            return await _not_in_the_call(interaction)
         if self.requester is None or interaction.user.id == self.requester.id:
             return True
         await interaction.response.send_message(embed=qb.send_msg(
@@ -295,7 +320,7 @@ class NowPlayingPanel(discord.ui.View):
     async def interaction_check(self, interaction):
         voice = interaction.guild.voice_client if interaction.guild else None
         if self.cog._panel is self and voice is not None and voice.is_connected():
-            return True
+            return in_the_call(interaction) or await _not_in_the_call(interaction)
         # An old song's panel, or the bot has left: take the controls away.
         if self.cog._panel is self:
             self.cog._panel = self.cog._panel_msg = None
