@@ -18,3 +18,5 @@ python run.py
 
 `run.py` updates yt-dlp first (a stale yt-dlp is what usually breaks playback), then starts the bot.
 It needs a `credentials.py` with the bot token and database details in the folder above the repo (it is not in the repo).
+Age-restricted videos are retried with the YouTube cookies from Firefox, so keep Firefox signed in to
+YouTube on the machine running the bot - without it those songs just get skipped.
