@@ -36,7 +36,7 @@ async def db_add_song(song: str, link: str,):
 			INSERT INTO music (song, uses, link)
 			VALUES (%s, 1, %s)
 			ON DUPLICATE KEY UPDATE uses = uses + 1;
-			""", (song, link))
+			""", (song, link), idempotent=False)
 	except Exception as e:
 		log.warning(f"could not record '{song}': {type(e).__name__}: {e}")
 

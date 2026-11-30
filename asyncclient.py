@@ -176,12 +176,13 @@ class AsyncClient:
 
     # ---------------------------------------------------------------- query
 
-    async def _run_once(self, query, args, fetch):
+    async def _run_once(self, query, args, fetch, sent):
         pool = await self.ensure_db_pool()
         conn = await pool.acquire()
         try:
             cursor = await conn.cursor()
             try:
+                sent[0] = True
                 await cursor.execute(query, args)
                 if fetch == 'one':
                     return await cursor.fetchone()
@@ -203,23 +204,32 @@ class AsyncClient:
                 log.warning(f"could not release connection: {e}")
 
 
-    async def execute(self, query, args=None, *, fetch=None, retries=None):
+    async def execute(self, query, args=None, *, fetch=None, retries=None, idempotent=True):
         """Run a query, rebuilding the connection on a dropped link.
 
         `fetch` is None (returns rowcount), 'one' or 'all'.
         Raises the last error only if every attempt failed.
+
+        idempotent=False is for a write that must not run twice, such as a
+        counter: a timeout after the query went out may mean it ran and only
+        the answer was slow, so that one is not retried.
         """
         attempts = self.max_retries if retries is None else retries
         last_error = None
 
         for attempt in range(1, attempts + 1):
+            sent = [False]
             try:
                 return await asyncio.wait_for(
-                    self._run_once(query, args, fetch),
+                    self._run_once(query, args, fetch, sent),
                     timeout=self.query_timeout,
                 )
             except CONNECTION_ERRORS as e:
                 last_error = e
+                if not idempotent and sent[0] and isinstance(e, asyncio.TimeoutError):
+                    log.warning(f"db write timed out after it was sent; not retrying it: {query.split()[0]}")
+                    await self.drop_db_pool()
+                    raise
                 log.warning(f"db attempt {attempt}/{attempts} failed: "
                       f"{type(e).__name__}: {e}")
                 # Drop the pool; the tunnel is only rebuilt if it is actually
