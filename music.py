@@ -619,11 +619,20 @@ class Music(commands.Cog):
 
     def _toggle_loop(self, voice):
         self.loop = not self.loop
-        if self.loop and voice is not None and voice.is_playing():
+        if self.loop and voice is not None and (voice.is_playing() or voice.is_paused()):
             self.queue.append(self.now_playing)
-        if not self.loop and self.queue and self.now_playing == self.queue[0]:
-            self.queue.pop(0)
+        if not self.loop:
+            self._drop_loop_copy(self.now_playing)
         return self.loop
+
+    def _drop_loop_copy(self, song):
+        """Loop mode keeps the playing song in the queue, as the very same
+        list, usually at the end (later requests can follow it). Removes that
+        copy - and not a separate request for the same song."""
+        for i in range(len(self.queue) - 1, -1, -1):
+            if self.queue[i] is song:
+                del self.queue[i]
+                return
 
     def _leave_state(self):
         # Leaving on purpose is an immediate reset - no waiting on the
