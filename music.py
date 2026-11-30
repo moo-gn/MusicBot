@@ -796,6 +796,7 @@ class Music(commands.Cog):
             # Add the music
             self.queue.extend(data)
             if not self.is_playing:
+                self.is_playing = True      # claimed before any await, as `.p` does
                 await self.play_after(ctx)
 
             await ctx.send(embed=qb.queue_list(self.queue), view = Paginator(self.queue, qb.queue_list) if len(self.queue)> 25 else None)
@@ -811,6 +812,7 @@ class Music(commands.Cog):
             # Add the music
             self.queue.extend(data)
             if not self.is_playing:
+                self.is_playing = True      # claimed before any await, as `.p` does
                 await self.play_after(ctx)
 
             await ctx.send(embed=qb.queue_list(self.queue), view = Paginator(self.queue, qb.queue_list) if len(self.queue)> 25 else None)
@@ -824,6 +826,7 @@ class Music(commands.Cog):
             self.auto_play = not self.auto_play
             await ctx.send(embed=qb.send_msg("Autoplay turned {status}".format(status="on 🤖" if self.auto_play else "off ▶️")))
             if not self.is_playing:
+                self.is_playing = True      # claimed before any await, as `.p` does
                 await self.play_after(ctx)
 
     @commands.hybrid_command(aliases=['B'])
