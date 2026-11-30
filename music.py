@@ -309,6 +309,9 @@ class Music(commands.Cog):
                     player = await self._make_player(song[1])
                 except (youtube_dl.utils.DownloadError, asyncio.TimeoutError) as error:
                     log.warning("fetch failed for '%s' (%s)", song[0], song[1], exc_info=True)
+                    if self.loop:
+                        # it would fail again every lap, adding a random song each time
+                        self._drop_loop_copy(song)
                     if is_gone(error):
                         self._spawn(self._offer_replacement(ctx, song, "Skipped"))
                     else:
