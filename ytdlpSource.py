@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+import threading
 
 from urllib.parse import parse_qs, urlparse
 
@@ -73,9 +74,22 @@ ffmpeg_options = {
 # means age restricted videos.
 COOKIE_BROWSER = "firefox"
 
-ytdl = youtube_dl.YoutubeDL(ytdl_format_options)
-ytdl_with_cookies = youtube_dl.YoutubeDL(
-    {**ytdl_format_options, 'cookiesfrombrowser': (COOKIE_BROWSER,)})
+# A YoutubeDL is not safe to use from two threads at once, and the prefetch
+# runs while other fetches do. Building one costs ~95ms, so each executor
+# thread keeps its own pair instead of building one per song.
+_per_thread = threading.local()
+
+
+def _downloader(cookies):
+    name = 'with_cookies' if cookies else 'signed_out'
+    downloader = getattr(_per_thread, name, None)
+    if downloader is None:
+        options = ytdl_format_options
+        if cookies:
+            options = {**options, 'cookiesfrombrowser': (COOKIE_BROWSER,)}
+        downloader = youtube_dl.YoutubeDL(options)
+        setattr(_per_thread, name, downloader)
+    return downloader
 
 EXTRACT_TIMEOUT = 45
 
@@ -121,13 +135,13 @@ class YTDLPSource(discord.PCMVolumeTransformer):
         safe to run ahead of time. Starts no processes."""
         loop = loop or asyncio.get_event_loop()
         try:
-            data = await cls._extract(ytdl, url, loop, timeout)
+            data = await cls._extract(False, url, loop, timeout)
         except youtube_dl.utils.DownloadError as e:
             # Age restricted and members-only videos need an account; anything
             # else that failed signed out is worth one retry with cookies too.
             log.warning("signed out extraction failed for %s (%s); "
                         "retrying with %s cookies", url, e, COOKIE_BROWSER)
-            data = await cls._extract(ytdl_with_cookies, url, loop, timeout)
+            data = await cls._extract(True, url, loop, timeout)
         if 'entries' in data:
             # A url that is not a video - the homepage, a channel, a dead search -
             # comes back as a playlist with nothing in it. Raising here routes it
@@ -155,8 +169,9 @@ class YTDLPSource(discord.PCMVolumeTransformer):
         return cls.from_data(await cls.fetch_data(url, loop=loop, timeout=timeout))
 
     @staticmethod
-    async def _extract(downloader, url, loop, timeout):
+    async def _extract(cookies, url, loop, timeout):
         def extract():
+            downloader = _downloader(cookies)
             # yt-dlp caches the cookiejar on the YoutubeDL object for its whole
             # lifetime, so a long running bot would keep using whatever the
             # browser held at startup and never notice a rotation. Dropping the
