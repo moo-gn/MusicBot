@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 
 import discord
 from discord.ext import commands
@@ -22,7 +23,9 @@ sys.path.append("..")
 import credentials
 
 #Put your bot token here 
-TOKEN = credentials.Rhythm
+# Rhythm is the real bot. MUSICBOT_TOKEN names another token in credentials
+# (e.g. Music_Test) to run a different bot from the same code.
+TOKEN = getattr(credentials, os.getenv('MUSICBOT_TOKEN', 'Rhythm'))
 GENIUS_TOKEN = credentials.Genius
 
 async def main():
