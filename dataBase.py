@@ -1,5 +1,9 @@
+import logging
+
 from asyncclient import AsyncClient 
 import embeds as  qb
+
+log = logging.getLogger("musicbot.db")
 
 import sys
 sys.path.append("..")
@@ -34,7 +38,7 @@ async def db_add_song(song: str, link: str,):
 			ON DUPLICATE KEY UPDATE uses = uses + 1;
 			""", (song, link))
 	except Exception as e:
-		print(f"[DB] could not record '{song}': {type(e).__name__}: {e}")
+		log.warning(f"could not record '{song}': {type(e).__name__}: {e}")
 
 async def random_songs(ctx, amount = 5):
 	"""
@@ -45,7 +49,7 @@ async def random_songs(ctx, amount = 5):
 			"SELECT song,link FROM music WHERE uses > 2 AND COALESCE(blacklisted, 0) = 0 ORDER BY rand() LIMIT %s;",
 			(amount,), fetch='all')
 	except Exception as e:
-		print(f"[DB] random_songs failed: {type(e).__name__}: {e}")
+		log.warning(f"random_songs failed: {type(e).__name__}: {e}")
 		await ctx.send(embed=qb.send_msg(DB_UNREACHABLE))
 		return []
 	
@@ -58,7 +62,7 @@ async def artist_songs(ctx, msg, amount = 10):
 			"SELECT song,link FROM music WHERE song LIKE %s ORDER BY rand() LIMIT %s;",
 			(f"%{msg}%", amount), fetch='all')
 	except Exception as e:
-		print(f"[DB] artist_songs failed: {type(e).__name__}: {e}")
+		log.warning(f"artist_songs failed: {type(e).__name__}: {e}")
 		await ctx.send(embed=qb.send_msg(DB_UNREACHABLE))
 		return []
 
@@ -83,7 +87,7 @@ async def blacklist(ctx, msg):
 		await client.execute(
 			"UPDATE music SET blacklisted=%s WHERE song=%s;", (blacklisted, msg))
 	except Exception as e:
-		print(f"[DB] blacklist failed: {type(e).__name__}: {e}")
+		log.warning(f"blacklist failed: {type(e).__name__}: {e}")
 		await ctx.send(embed=qb.send_msg(DB_UNREACHABLE))
 		return
 
@@ -101,7 +105,7 @@ async def db_replace_link(old_link, new_link):
 		return await client.execute(
 			"UPDATE music SET link=%s WHERE link=%s;", (new_link, old_link))
 	except Exception as e:
-		print(f"[DB] could not replace link {old_link}: {type(e).__name__}: {e}")
+		log.warning(f"could not replace link {old_link}: {type(e).__name__}: {e}")
 		return None
 
 async def get_blacklist(ctx):
@@ -112,7 +116,7 @@ async def get_blacklist(ctx):
 		return await client.execute(
 			"SELECT song FROM music WHERE blacklisted=1 ORDER BY song;", fetch='all')
 	except Exception as e:
-		print(f"[DB] get_blacklist failed: {type(e).__name__}: {e}")
+		log.warning(f"get_blacklist failed: {type(e).__name__}: {e}")
 		await ctx.send(embed=qb.send_msg(DB_UNREACHABLE))
 		return []
 
@@ -133,7 +137,7 @@ async def db_log_event(message_id, ts, channel_id, user_id, user_name, action, s
 			""", (message_id, ts, channel_id, user_id, user_name, action, song))
 		return True
 	except Exception as e:
-		print(f"[DB] could not log {action} '{song}': {type(e).__name__}: {e}")
+		log.warning(f"could not log {action} '{song}': {type(e).__name__}: {e}")
 		return False
 
 # A like is a state, not a tally: one per person and song, removed on unlike.
@@ -147,7 +151,7 @@ async def db_has_liked(user_id, song):
 			(user_id, song), fetch='one')
 		return row is not None
 	except Exception as e:
-		print(f"[DB] like lookup failed: {type(e).__name__}: {e}")
+		log.warning(f"like lookup failed: {type(e).__name__}: {e}")
 		return None
 
 async def db_unlike(user_id, song):
@@ -160,7 +164,7 @@ async def db_unlike(user_id, song):
 			(user_id, song))
 		return True
 	except Exception as e:
-		print(f"[DB] unlike failed: {type(e).__name__}: {e}")
+		log.warning(f"unlike failed: {type(e).__name__}: {e}")
 		return False
 
 async def db_blacklisted_links():
@@ -172,7 +176,7 @@ async def db_blacklisted_links():
 		return {row[0] for row in await client.execute(
 			"SELECT link FROM music WHERE blacklisted=1 AND link IS NOT NULL;", fetch='all')}
 	except Exception as e:
-		print(f"[DB] blacklist lookup failed: {type(e).__name__}: {e}")
+		log.warning(f"blacklist lookup failed: {type(e).__name__}: {e}")
 		return set()
 
 # Suggestions. Every deliberate request counts for all time, and one made in
@@ -226,7 +230,7 @@ async def db_listener_suggestions(listener_ids):
 			""", (RECENT_BOOST, RECENT_DAYS, RECENT_BOOST, RECENT_DAYS, RECENT_DAYS,
 			      *listener_ids, SUGGESTION_POOL), fetch='all')
 	except Exception as e:
-		print(f"[DB] listener suggestions failed: {type(e).__name__}: {e}")
+		log.warning(f"listener suggestions failed: {type(e).__name__}: {e}")
 		return []
 
 async def db_suggestions(user_id):
@@ -257,5 +261,5 @@ async def db_suggestions(user_id):
 			""", (RECENT_BOOST, RECENT_DAYS, user_id, PERSONAL_WEIGHT, user_id, SUGGESTION_POOL),
 			fetch='all')
 	except Exception as e:
-		print(f"[DB] suggestions failed: {type(e).__name__}: {e}")
+		log.warning(f"suggestions failed: {type(e).__name__}: {e}")
 		return []

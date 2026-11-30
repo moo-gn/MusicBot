@@ -1,7 +1,10 @@
 import asyncio
+import logging
 
 import aiomysql
 import asyncssh
+
+log = logging.getLogger("musicbot.db")
 
 
 # Errors that mean "the link to the database is gone" rather than "the query is
@@ -79,7 +82,7 @@ class AsyncClient:
             )
         except OSError as e:
             # Port still held by a listener we lost track of: take any free one.
-            print(f"[SSH] local port {self.local_port} unavailable ({e}); "
+            log.warning(f"local port {self.local_port} unavailable ({e}); "
                   f"binding an ephemeral port instead")
             self.listener = await self.tunnel.forward_local_port(
                 '127.0.0.1', 0, self.remote_bind_address, 3306
@@ -113,14 +116,14 @@ class AsyncClient:
                 listener.close()
                 await asyncio.wait_for(listener.wait_closed(), timeout=5)
             except Exception as e:
-                print(f"[SSH] listener did not close cleanly: {e}")
+                log.warning(f"listener did not close cleanly: {e}")
 
         if tunnel is not None:
             try:
                 tunnel.close()
                 await asyncio.wait_for(tunnel.wait_closed(), timeout=5)
             except Exception as e:
-                print(f"[SSH] tunnel did not close cleanly: {e}")
+                log.warning(f"tunnel did not close cleanly: {e}")
 
     # ------------------------------------------------------------------- db
 
@@ -165,7 +168,7 @@ class AsyncClient:
             # back, so it must not be trusted without a timeout.
             await asyncio.wait_for(pool.wait_closed(), timeout=5)
         except Exception as e:
-            print(f"[DB] pool did not close cleanly ({e}); terminating it")
+            log.warning(f"pool did not close cleanly ({e}); terminating it")
             try:
                 pool.terminate()
             except Exception:
@@ -197,7 +200,7 @@ class AsyncClient:
             try:
                 pool.release(conn)
             except Exception as e:
-                print(f"[DB] could not release connection: {e}")
+                log.warning(f"could not release connection: {e}")
 
 
     async def execute(self, query, args=None, *, fetch=None, retries=None):
@@ -217,7 +220,7 @@ class AsyncClient:
                 )
             except CONNECTION_ERRORS as e:
                 last_error = e
-                print(f"[RECOVERY] db attempt {attempt}/{attempts} failed: "
+                log.warning(f"db attempt {attempt}/{attempts} failed: "
                       f"{type(e).__name__}: {e}")
                 # Drop the pool; the tunnel is only rebuilt if it is actually
                 # dead, so a one-off reset costs a reconnect, not a full teardown.
