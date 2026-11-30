@@ -42,7 +42,7 @@ async def random_songs(ctx, amount = 5):
 	"""
 	try:
 		return await client.execute(
-			"SELECT song,link FROM music WHERE uses > 2 AND blacklisted=0 ORDER BY rand() LIMIT %s;",
+			"SELECT song,link FROM music WHERE uses > 2 AND COALESCE(blacklisted, 0) = 0 ORDER BY rand() LIMIT %s;",
 			(amount,), fetch='all')
 	except Exception as e:
 		print(f"[DB] random_songs failed: {type(e).__name__}: {e}")
