@@ -3,7 +3,6 @@
 discord.py>=2.4
 PyNaCl>=1.5            # discord.py needs it for voice, imported indirectly
 yt-dlp>=2026.8.19
-aiohttp>=3.8           # youtube search in search_yt.py
 aiomysql>=0.2          # pulls in PyMySQL
 asyncssh>=2.21         # ssh tunnel to the pythonanywhere database
 lyricsgenius>=3.6
