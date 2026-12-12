@@ -313,9 +313,10 @@ class Music(commands.Cog):
                         # it would fail again every lap, adding a random song each time
                         self._drop_loop_copy(song)
                     if is_gone(error):
+                        # The replacement offer stands in for it; no random filler.
                         self._spawn(self._offer_replacement(ctx, song, "Skipped"))
-                    else:
-                        await ctx.send(embed=qb.send_msg(f"'**{song[0]}**' is unavailable retrying with another song!"))
+                        return await self.play_after(ctx)
+                    await ctx.send(embed=qb.send_msg(f"'**{song[0]}**' is unavailable retrying with another song!"))
                     song = await random_songs(ctx, 1)
                     if not song:
                         self.is_playing = False
