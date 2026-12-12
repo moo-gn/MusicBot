@@ -250,6 +250,45 @@ async def search_videos(query, loop, limit=SEARCH_RESULTS, timeout=EXTRACT_TIMEO
     return []
 
 
+# A pasted playlist is queued up to this many songs.
+PLAYLIST_LIMIT = 100
+
+
+def playlist_id(text):
+    """The id of the YouTube playlist a pasted link points at, or None. A Mix
+    (RD...) is YouTube's radio for one video, not a list anyone made: a link
+    out of one plays just its video, as before."""
+    url = urlparse((text or '').strip())
+    host = url.netloc.lower()
+    if not (host in ('youtube.com', 'youtu.be') or host.endswith('.youtube.com')):
+        return None
+    list_id = parse_qs(url.query).get('list', [None])[0]
+    if not list_id or list_id.startswith('RD'):
+        return None
+    return list_id
+
+
+async def playlist_songs(list_id, loop, limit=PLAYLIST_LIMIT, timeout=EXTRACT_TIMEOUT):
+    """(name, [(title, link)], total) for a YouTube playlist: its first `limit`
+    playable videos and how many it holds. Raises if it can't be read."""
+    options = {**mix_options, 'playlistend': limit}
+
+    def extract():
+        with youtube_dl.YoutubeDL(options) as ydl:
+            return ydl.extract_info(f"https://www.youtube.com/playlist?list={list_id}", download=False)
+
+    info = await asyncio.wait_for(loop.run_in_executor(None, extract), timeout=timeout)
+    songs = []
+    for entry in (info or {}).get('entries') or []:
+        if not entry:
+            continue
+        title = entry.get('title')
+        # deleted and private videos stay listed as "[Deleted video]" etc.
+        if entry.get('id') and title and not re.fullmatch(r"\[(Deleted|Private) video\]", title):
+            songs.append((title, f"https://www.youtube.com/watch?v={entry['id']}"))
+    return (info or {}).get('title') or 'the playlist', songs, (info or {}).get('playlist_count')
+
+
 async def related_songs(link, loop, timeout=EXTRACT_TIMEOUT):
     """[(title, link)] from YouTube's mix for the video at `link`, or [] if
     there is none or it can't be fetched. Never raises."""

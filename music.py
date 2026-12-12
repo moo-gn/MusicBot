@@ -19,7 +19,8 @@ from dataBase import (db_add_song, db_log_event, db_listener_suggestions, db_sug
 import embeds as qb
 from embed_paginator import Paginator
 from panel import NowPlayingPanel, ReplaceLink, rank_candidates
-from ytdlpSource import YTDLPSource, related_songs, search_videos, is_gone
+from ytdlpSource import (YTDLPSource, related_songs, search_videos, is_gone, playlist_id,
+                         playlist_songs, PLAYLIST_LIMIT)
 from search_yt import search
 from lyricsgenius import Genius
 from genius_search import smart_clean_lyrics, chunk_lyrics
@@ -134,10 +135,13 @@ class Music(commands.Cog):
             await ctx.send(embed=qb.send_msg(f'Joined **{ctx.author.voice.channel.name}**'))
 
     @commands.hybrid_command(aliases=["p"])
-    @app_commands.describe(query="What to search YouTube for")
+    @app_commands.describe(query="What to search YouTube for, or a YouTube playlist link")
     async def play(self, ctx:Context, *, query: str):
         """Search yt and streams it"""
         async with ctx.typing():
+            list_id = playlist_id(query)
+            if list_id:
+                return await self._queue_playlist(ctx, list_id)
             info = await search(query)
             song = [info[0], info[1], ctx.author]
             loop_tag = " 🔁" if self.loop else ""
@@ -152,6 +156,29 @@ class Music(commands.Cog):
                 msg = await ctx.send(embed=qb.send_msg(f'Added **{info[0]}** to queue {loop_tag}'))
                 self._record(msg, 'queue', info[0], ctx.author)
 
+
+    async def _queue_playlist(self, ctx, list_id):
+        """`.p` with a YouTube playlist link: queues its songs in order,
+        requested by whoever pasted it."""
+        try:
+            name, songs, total = await playlist_songs(list_id, self.bot.loop)
+        except Exception:
+            log.warning("could not read playlist %s", list_id, exc_info=True)
+            return await ctx.send(embed=qb.send_msg("Couldn't read that playlist - is it private?"))
+        if not songs:
+            return await ctx.send(embed=qb.send_msg(f'**{name}** has nothing playable in it'))
+        self.queue.extend([title, link, ctx.author] for title, link in songs)
+        start = not self.is_playing
+        if start:
+            self.is_playing = True      # claimed before any await, as `.p` does
+        loop_tag = " 🔁" if self.loop else ""
+        capped = f' (the first {len(songs)} of {total})' if total and total > PLAYLIST_LIMIT else ''
+        await ctx.send(embed=qb.send_msg(
+            f'Added **{len(songs)}** songs from **{name}**{capped} to queue {loop_tag}'))
+        if start:
+            await self.play_after(ctx)
+        else:
+            self._schedule_prefetch()
 
     async def _start_now(self, ctx, song, requested_by):
         """Plays `song` straight away; the caller has already set is_playing,
