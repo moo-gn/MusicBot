@@ -1,7 +1,14 @@
+import sys
 from discord import Embed
 from typing import List
 
+sys.path.append("..")
+import credentials
+
 color_in = 0x8dffd3
+# {user id: label} shown after that person's name as "Requested by" - kept in
+# credentials.py, out of the repo.
+REQUESTER_LABELS = getattr(credentials, 'requester_labels', {})
 
 def queue_list(song_list: List[str], page: int = 1, title = "Song Queue:"):
   """
@@ -110,6 +117,9 @@ def now_playing(title: str, link: str, duration, requester=None, thumbnail=None,
   embed.add_field(name='Duration', value=f'`{_clock(duration) or "live"}`', inline=True)
   # a person, a label such as autoplay's, or nobody (a random pick)
   who = requester.mention if hasattr(requester, 'mention') else (requester or '🎲 random pick')
+  label = REQUESTER_LABELS.get(getattr(requester, 'id', None))
+  if label:
+    who = f'{who} ({label})'
   embed.add_field(name='Requested by', value=who, inline=True)
   if thumbnail:
     embed.set_thumbnail(url=thumbnail)
